@@ -57,6 +57,18 @@ public:
 
     sync(rewriter, loc, op);
 
+    // A reduction can combine the per-warp partials in
+    // registers, which drops the write-back and the second barrier of the
+    // generic path. Tuple reductions must combine all operands together.
+    if (helper.getInterWarpSizeWithUniqueData() > 1 &&
+        (op.getNumOperands() == 1 || isCheapTupleCombiner(op))) {
+      if (op.getNumOperands() == 1)
+        directCombineAndPackResult(helper, smemShape, smemBases, rewriter);
+      else
+        directCombineTupleAndPackResult(helper, smemShape, smemBases, rewriter);
+      return success();
+    }
+
     // The second round of shuffle reduction
     //   now the problem size: sizeInterWarps, s1, s2, .. , sn
     //   where sizeInterWarps is 2^m
@@ -78,6 +90,20 @@ public:
 
 private:
   const TargetInfoBase &targetInfo;
+
+  // Every output thread combines the partials. Keep expensive user-defined
+  // state updates (e.g. Welford division/multiplication) on the generic path
+  // until their redundant arithmetic cost has been measured.
+  static bool isCheapTupleCombiner(triton::ReduceOp op) {
+    auto &block = op.getCombineOp().front();
+    if (std::distance(block.begin(), block.end()) > 24)
+      return false;
+    return llvm::all_of(block, [](Operation &combine) {
+      return isa<arith::AddFOp, arith::AddIOp, arith::CmpFOp, arith::CmpIOp,
+                 arith::SelectOp, arith::AndIOp, arith::OrIOp, arith::XOrIOp,
+                 arith::ConstantOp, triton::ReduceReturnOp>(combine);
+    });
+  }
 
   void accumulate(Location loc, ConversionPatternRewriter &rewriter,
                   Region &combineOp, SmallVector<Value> &acc, ValueRange cur,
@@ -323,6 +349,184 @@ private:
         readOffset = b.add(readOffset, b.i32_val(numThreads));
       }
     }
+  }
+
+  // HCU extension: combine coupled state (e.g. argmax value/index) directly
+  // from each warp in registers. Combining operands separately is invalid.
+  void directCombineTupleAndPackResult(
+      ReduceOpHelper &helper, ArrayRef<unsigned> smemShape,
+      ArrayRef<Value> smemBases, ConversionPatternRewriter &rewriter) const {
+    auto op = helper.getOperation();
+    auto loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    unsigned axis = op.getAxis();
+    auto order = helper.getOrderWithAxisAtBeginning();
+    auto resultTy = dyn_cast<RankedTensorType>(op.getResult()[0].getType());
+    SmallVector<SmallVector<Value>> resultIndices;
+    if (resultTy)
+      resultIndices = emitIndices(
+          loc, rewriter, targetInfo,
+          cast<SliceEncodingAttr>(resultTy.getEncoding()), resultTy, true);
+    else
+      resultIndices.push_back({});
+
+    SmallVector<SmallVector<Value>> values(op.getNumOperands());
+    for (auto indices : resultIndices) {
+      indices.insert(indices.begin() + axis, b.i32_val(0));
+      if (resultTy) {
+        for (unsigned d = 0; d < resultTy.getRank(); ++d) {
+          unsigned scratchDim = d < axis ? d : d + 1;
+          if (resultTy.getShape()[d] > smemShape[scratchDim])
+            indices[scratchDim] =
+                b.urem(indices[scratchDim], b.i32_val(smemShape[scratchDim]));
+        }
+      }
+      SmallVector<Value> acc;
+      for (unsigned w = 0; w < helper.getInterWarpSizeWithUniqueData(); ++w) {
+        indices[axis] = b.i32_val(w);
+        auto offset = linearize(rewriter, loc, indices, smemShape, order);
+        SmallVector<Value> partial;
+        for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+          auto elemTy = getElementType(op, i);
+          auto ptr =
+              b.gep(smemBases[i].getType(), elemTy, smemBases[i], offset);
+          partial.push_back(b.load(elemTy, ptr));
+        }
+        accumulate(loc, rewriter, op.getCombineOp(), acc, partial);
+      }
+      for (unsigned i = 0; i < op.getNumOperands(); ++i)
+        values[i].push_back(acc[i]);
+    }
+    SmallVector<Value> results;
+    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+      auto type = op.getResult()[i].getType();
+      results.push_back(isa<RankedTensorType>(type)
+                            ? packLLElements(loc, getTypeConverter(), values[i],
+                                             rewriter, type)
+                            : values[i][0]);
+    }
+    rewriter.replaceOp(op, results);
+  }
+
+  // HCU extension: combine per-warp partials directly into each result
+  // element instead of writing the combined value back to shared memory.
+  //
+  // Generic cross-warp path (one more barrier and a round trip through SMEM):
+  //
+  //   warp partials -> SMEM -> barrier -> one warp combines -> SMEM -> barrier
+  //                                                    -> all threads reload
+  //
+  // HCU path (all threads do the same small combine in registers):
+  //
+  //   warp partials -> SMEM -> barrier -> every thread loads W partials
+  //                                      -> register combine -> result
+  //
+  // This removes the second CTA barrier. It is restricted to single-operand
+  // reductions; multi-operand reductions keep the generic lowering.
+  void directCombineAndPackResult(
+      ReduceOpHelper &helper, SmallVector<unsigned> smemShape,
+      SmallVector<Value> &smemBases,
+      ConversionPatternRewriter &rewriter) const {
+    triton::ReduceOp op = helper.getOperation();
+    Location loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto axis = op.getAxis();
+    auto smemOrder = helper.getOrderWithAxisAtBeginning();
+    unsigned sizeInterWarps = helper.getInterWarpSizeWithUniqueData();
+    SmallVector<Value> results(op.getNumOperands());
+    for (unsigned i = 0; i < op.getNumOperands(); ++i) {
+      auto elemTy = getElementType(op, i);
+      if (auto resultTy =
+              dyn_cast<RankedTensorType>(op.getResult()[i].getType())) {
+        auto resultLayout = cast<SliceEncodingAttr>(resultTy.getEncoding());
+        unsigned resultElems = getTotalElemsPerThread(resultTy);
+        auto resultIndices = emitIndices(loc, rewriter, targetInfo,
+                                         resultLayout, resultTy, true);
+        auto resultShape = resultTy.getShape();
+        SmallVector<Value> resultVals(resultElems);
+        for (size_t j = 0; j < resultElems; ++j) {
+          SmallVector<Value> readIdx = resultIndices[j];
+          readIdx.insert(readIdx.begin() + axis, b.i32_val(0));
+          for (size_t resultIdx = 0, resultDim = resultShape.size();
+               resultIdx < resultDim; ++resultIdx) {
+            auto smemIdx =
+                resultIdx < op.getAxis() ? resultIdx : resultIdx + 1;
+            if (resultShape[resultIdx] > smemShape[smemIdx])
+              readIdx[smemIdx] =
+                  b.urem(readIdx[smemIdx], b.i32_val(smemShape[smemIdx]));
+          }
+          SmallVector<Value> acc;
+          bool vecRead =
+              elemTy.getIntOrFloatBitWidth() >= 8 &&
+              smemOrder.front() == static_cast<unsigned>(axis) &&
+              (sizeInterWarps == 2 || sizeInterWarps == 4 ||
+               sizeInterWarps == 8);
+          if (vecRead) {
+            // The warp-partial axis is the fastest in the scratch layout, so
+            // all partials of one result element are contiguous. Read them
+            // with one vector load instead of sizeInterWarps scalar loads.
+            readIdx[axis] = b.i32_val(0);
+            Value readOffset =
+                linearize(rewriter, loc, readIdx, smemShape, smemOrder);
+            Value readPtr = b.gep(smemBases[i].getType(), elemTy,
+                                  smemBases[i], readOffset);
+            // The scratch offset alone does not prove vector alignment.
+            // For kernels, prove it from global_smem's declared alignment
+            // and the allocation offset. The contiguous partial axis makes
+            // each read offset a multiple of the vector width. Device
+            // functions with an incoming scratch pointer stay conservative.
+            unsigned alignBytes =
+                std::max(1u, elemTy.getIntOrFloatBitWidth() / 8);
+            auto func = op->getParentOfType<FunctionOpInterface>();
+            auto module = op->getParentOfType<ModuleOp>();
+            auto global = dyn_cast_or_null<LLVM::GlobalOp>(
+                module.lookupSymbol("global_smem"));
+            auto offset = op->getAttrOfType<IntegerAttr>("allocation.offset");
+            unsigned vectorBytes = sizeInterWarps * alignBytes;
+            if (func && LLVM::isKernel(func) && global && offset) {
+              unsigned proven =
+                  std::min<unsigned>(vectorBytes, global.getAlignment().value_or(1));
+              while (proven > alignBytes &&
+                     offset.getValue().urem(proven) != 0)
+                proven /= 2;
+              alignBytes = std::max(alignBytes, proven);
+            }
+            Value vec = b.load(vec_ty(elemTy, sizeInterWarps), readPtr,
+                               /*alignment*/ alignBytes,
+                               /*volatile*/ false, /*nonTemporal*/ false);
+            for (unsigned w = 0; w < sizeInterWarps; ++w) {
+              Value cur = b.extract_element(elemTy, vec, b.i32_val(w));
+              accumulate(loc, rewriter, op.getCombineOp(), acc,
+                         ValueRange{cur});
+            }
+          } else {
+            for (unsigned w = 0; w < sizeInterWarps; ++w) {
+              readIdx[axis] = b.i32_val(w);
+              Value readOffset =
+                  linearize(rewriter, loc, readIdx, smemShape, smemOrder);
+              Value readPtr = b.gep(smemBases[i].getType(), elemTy,
+                                    smemBases[i], readOffset);
+              Value cur = b.load(elemTy, readPtr);
+              accumulate(loc, rewriter, op.getCombineOp(), acc,
+                         ValueRange{cur});
+            }
+          }
+          resultVals[j] = acc[0];
+        }
+        results[i] = packLLElements(loc, getTypeConverter(), resultVals,
+                                    rewriter, resultTy);
+      } else {
+        SmallVector<Value> acc;
+        for (unsigned w = 0; w < sizeInterWarps; ++w) {
+          Value readPtr = b.gep(smemBases[i].getType(), elemTy, smemBases[i],
+                                b.i32_val(w));
+          Value cur = b.load(elemTy, readPtr);
+          accumulate(loc, rewriter, op.getCombineOp(), acc, ValueRange{cur});
+        }
+        results[i] = acc[0];
+      }
+    }
+    rewriter.replaceOp(op, results);
   }
 
   // Load the final reduction from shared memory and replace the reduce result
