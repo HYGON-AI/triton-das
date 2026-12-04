@@ -125,6 +125,8 @@ class HIPOptions:
     # to retain the legacy model with newer HCU Clang builds.
     hcu_use_gfx946_sched_model_v2: bool = True
 
+    hcu_replace_abarrier_try_wait_with_test_wait: bool = True
+
     # WASP DS write -> ebarrier/abarrier -> DS read: omit the backend-forced
     # lgkmcnt(0) at the barrier when True; callers manage DS completion.
     disable_ebarrier_abarrier_ds_wait: bool = False
@@ -548,6 +550,12 @@ class HIPBackend(BaseBackend):
 
         if options.enable_fp_fusion:
             options_args.extend(["-mllvm=-fp-fuse=fast"])
+
+        if options.arch == "gfx946":
+            options_args.append(
+                "-mllvm=-hcu-replace-abarrier-try-wait-with-test-wait="
+                + str(options.hcu_replace_abarrier_try_wait_with_test_wait).lower()
+            )
 
         if options.disable_ebarrier_abarrier_ds_wait:
             options_args.append("-mllvm=-hcu-disable-barrier-ds-wait")
