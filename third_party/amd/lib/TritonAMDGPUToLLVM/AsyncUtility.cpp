@@ -3,6 +3,7 @@
 #include "Dialect/TritonAMDGPU/IR/Dialect.h"
 #include "TargetInfo.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "triton/Analysis/Membar.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 #include "llvm/ADT/TypeSwitch.h"
 
@@ -59,6 +60,8 @@ void addLocalBarrierAfterAmdGpuAsyncWait(ModuleOp mod) {
 
   IRRewriter builder(mod.getContext());
   for (auto waitOp : waits) {
+    if (isInAbarrierSeqInterval(waitOp))
+      continue;
     if (isa<mlir::gpu::BarrierOp, gpu::LocalBarrierOp>(waitOp->getNextNode()))
       continue;
 

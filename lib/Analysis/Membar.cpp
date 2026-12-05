@@ -5,9 +5,35 @@
 
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Interfaces/ControlFlowInterfaces.h"
+#include "llvm/ADT/DenseSet.h"
 #include <deque>
 
 namespace mlir {
+
+bool isInAbarrierSeqInterval(Operation *op) {
+  SmallVector<Operation *> pending;
+  DenseSet<Operation *> visited;
+  auto enqueuePrevious = [&](Operation *current) {
+    if (Operation *previous = current->getPrevNode())
+      pending.push_back(previous);
+    else
+      for (Block *predecessor : current->getBlock()->getPredecessors())
+        pending.push_back(predecessor->getTerminator());
+  };
+  enqueuePrevious(op);
+  while (!pending.empty()) {
+    Operation *current = pending.pop_back_val();
+    if (!visited.insert(current).second)
+      continue;
+    // Match native boundaries without an HCU/ROCDL dependency in shared analysis.
+    StringRef name = current->getName().getStringRef();
+    if (name == "rocdl.hcu.s.abarrier.seq")
+      return true;
+    if (name != "rocdl.hcu.s.abarrier.arrive")
+      enqueuePrevious(current);
+  }
+  return false;
+}
 
 void MembarOrFenceAnalysis::run(FuncBlockInfoMapT &funcBlockInfoMap) {
   FunctionOpInterface funcOp =
@@ -165,6 +191,10 @@ void MembarAnalysis::insertBarrier(Operation *op, OpBuilder *builder) {
 void MembarAnalysis::update(Operation *op, BlockInfo *blockInfo,
                             FuncBlockInfoMapT *funcBlockInfoMap,
                             OpBuilder *builder) {
+  // The kernel owns all dependencies inside seq/arrive. Preserve outside history.
+  if (isInAbarrierSeqInterval(op))
+    return;
+
   if (isa<gpu::BarrierOp, triton::gpu::LocalBarrierOp>(op)) {
     // If the current op is a barrier, we sync previous reads and writes
     blockInfo->sync();

@@ -56,6 +56,9 @@ public:
 private:
   void update(Operation *op, BlockInfo *blockInfo,
               FuncBlockInfoMapT *funcBlockInfoMap, OpBuilder *builder) override {
+    if (isInAbarrierSeqInterval(op))
+      return;
+
     if (isScalePublicationBarrier(op)) {
       blockInfo->sync();
       return;
@@ -117,6 +120,8 @@ void addLocalBarrierForScaleMemory(ModuleAllocation *allocation) {
   // gfx946 keeps ttg.async_wait through asyncmark lowering. Expose its
   // rendezvous before Scale analysis, rather than waiting for Shared membar.
   allocation->getModuleOp().walk([&](gpu::AsyncWaitOp wait) {
+    if (isInAbarrierSeqInterval(wait))
+      return;
     if (isa_and_nonnull<gpu::LocalBarrierOp, mlir::gpu::BarrierOp>(
             wait->getNextNode()))
       return;
