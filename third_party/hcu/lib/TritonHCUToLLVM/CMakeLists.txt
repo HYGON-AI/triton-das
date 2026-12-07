@@ -19,6 +19,7 @@ add_triton_library(TritonHCUToLLVM
   MlsOpToLLVM.cpp
   WaitCntHCUUtility.cpp
   ConvertWarpSpecializeToLLVM.cpp
+  DisableEbarrier.cpp
   AllocateScaleBuffer.cpp
   ScaleMembar.cpp
 

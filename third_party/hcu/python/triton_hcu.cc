@@ -72,8 +72,8 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
         py::arg("lds_prefetch_distance") = 1);
   ADD_PASS_OPTION_WRAPPER_1("add_prepare_wasp_split_plan",
                             mlir::createTritonHCUPrepareWaspSplitPlan, int);
-  ADD_PASS_WRAPPER_0("add_consumer_pingpong",
-                     mlir::createTritonHCUConsumerPingpong);
+  ADD_PASS_OPTION_WRAPPER_1("add_consumer_pingpong",
+                            mlir::createTritonHCUConsumerPingpong, bool);
   ADD_PASS_OPTION_WRAPPER_1("add_optimize_partition_warps",
                             mlir::triton::gpu::createTritonGPUOptimizePartitionWarpsHCU,
                             bool);
@@ -128,11 +128,18 @@ void init_triton_hcu_passes_ttgpuir(py::module &&m) {
   ADD_PASS_OPTION_WRAPPER_6("add_convert_to_buffer_ops",
                             mlir::createTritonAMDGPUConvertToBufferOps,
                             const std::string &, bool, bool, bool, bool, bool);
-  m.def("add_warp_specialize_to_llvm", [](mlir::PassManager &pm, const std::string &arch,
-      bool wdraEnabled) {
-    pm.addPass(createHCUConvertWarpSpecializeToLLVM(
-        arch, wdraEnabled));
-  });}
+  ADD_PASS_WRAPPER_0("add_disable_ebarrier",
+                     mlir::createTritonHCUDisableEbarrier);
+  m.def(
+      "add_warp_specialize_to_llvm",
+      [](mlir::PassManager &pm, const std::string &arch, bool wdraEnabled,
+         bool disableEbarrier) {
+        pm.addPass(createHCUConvertWarpSpecializeToLLVM(arch, wdraEnabled,
+                                                     disableEbarrier));
+      },
+      py::arg("pm"), py::arg("arch"), py::arg("wdra_enabled"),
+      py::arg("disable_ebarrier") = false);
+}
 
 } // namespace
 

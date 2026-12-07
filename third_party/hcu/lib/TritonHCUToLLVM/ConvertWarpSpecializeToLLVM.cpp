@@ -7,6 +7,7 @@
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/Dialect/LLVMIR/ROCDLDialect.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Matchers.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "triton/Conversion/TritonGPUToLLVM/Passes.h"
 #include "triton/Conversion/TritonGPUToLLVM/TypeConverter.h"
@@ -94,8 +95,16 @@ enum BarrierIndex {
 };
 
 static void createBarrier(TritonLLVMIRRewriter &b, unsigned barIdx,
-                          std::optional<unsigned> numWarps) {
+                          std::optional<unsigned> numWarps,
+                          bool disableEbarrier) {
   assert(barIdx < 16 && "not enough barriers");
+  // Counted rendezvous must be handled before reaching native CTA lowering.
+  if (disableEbarrier) {
+    assert((!numWarps || *numWarps == 0) &&
+           "counted synchronization cannot use a whole-CTA s_barrier");
+    b.create<ROCDL::SBarrierOp>();
+    return;
+  }
   if (numWarps.has_value()) {
     b.create<ROCDL::HCUEbarrierSyncOp>(barIdx, numWarps.value());
   } else {
@@ -108,9 +117,10 @@ static bool isWarpGroupBarrierOp(Operation *op) {
 }
 
 static void rewriteBarrierOp(Operation *op, unsigned barIdx,
-                             std::optional<unsigned> numWarps) {
+                             std::optional<unsigned> numWarps,
+                             bool disableEbarrier) {
   TritonLLVMIRRewriter b(op->getLoc(), op);
-  createBarrier(b, barIdx, numWarps);
+  createBarrier(b, barIdx, numWarps, disableEbarrier);
   op->erase();
 }
 
@@ -210,14 +220,18 @@ static void elideTrivialCaptures(LLVM::LLVMFuncOp func,
 static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
                                               ArrayRef<WarpSpecializeOp> wsOps,
                                               unsigned defaultNumWarps,
-                                              unsigned mmaNumWarps) {
+                                              unsigned mmaNumWarps,
+                                              bool disableEbarrier) {
+  if (disableEbarrier)
+    return success();
   func.walk<mlir::WalkOrder::PreOrder>([&](Operation *op) {
     // Walk into default regions but not partition regions.
     if (isa<WarpSpecializePartitionsOp>(op))
       return WalkResult::skip();
 
     if (isWarpGroupBarrierOp(op)) {
-      rewriteBarrierOp(op, kDefaultWarpGroupBarrierIdx, defaultNumWarps);
+      rewriteBarrierOp(op, kDefaultWarpGroupBarrierIdx, defaultNumWarps,
+                       disableEbarrier);
       return WalkResult::skip();
     }
 
@@ -241,10 +255,11 @@ static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
         // Both MMA consumers must meet at the same ebarrier; a per-partition
         // ID would make the pingpong offset a no-op.
         if (bar->hasAttr(triton::HCU::kConsumerPingpongBarrierAttrName)) {
-          rewriteBarrierOp(bar, kConsumerPingpongBarrierIdx, mmaNumWarps);
+          rewriteBarrierOp(bar, kConsumerPingpongBarrierIdx, mmaNumWarps,
+                           disableEbarrier);
           return;
         }
-        rewriteBarrierOp(bar, barIdx, warpGroupSize);
+        rewriteBarrierOp(bar, barIdx, warpGroupSize, disableEbarrier);
       });
     }
   }
@@ -254,7 +269,8 @@ static LogicalResult rewriteWarpGroupBarriers(LLVM::LLVMFuncOp func,
 
 static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &sinkBlocks,
                                     const AMD::TargetInfo &targetInfo,
-                                    const triton::HCU::WaspTopology &topo) {
+                                    const triton::HCU::WaspTopology &topo,
+                                    bool disableEbarrier) {
   TritonLLVMIRRewriter b(ws.getLoc(), ws.getContext());
 
   // Generic Gluon partitions may not use abarriers. Only join the teardown
@@ -269,7 +285,8 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &s
     // Load the explicit captures from shared memory and replace the block args
     // if there are any.
     b.setInsertionPointToStart(&partition->front());
-    createBarrier(b, kSwitchLoopBarrierIdx, /*numWarps=*/std::nullopt);
+    createBarrier(b, kSwitchLoopBarrierIdx, /*numWarps=*/std::nullopt,
+                  disableEbarrier);
 
     if (partition->getNumArguments()) {
       auto captureType = LLVM::LLVMStructType::getLiteral(
@@ -305,7 +322,7 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &s
       if (earliestInvOp) {
         TritonLLVMIRRewriter invBuilder(earliestInvOp.getLoc(), earliestInvOp);
         createBarrier(invBuilder, kAbarrierInvBarrierIdx,
-                      /*numWarps=*/std::nullopt);
+                      /*numWarps=*/std::nullopt, disableEbarrier);
       }
     }
 
@@ -317,14 +334,16 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &s
       if (sink != nullptr) {
         if (isLoadPartition && hasAbarrierInv)
           createBarrier(b, kAbarrierInvBarrierIdx,
-                        /*numWarps=*/std::nullopt);
-        createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt);
+                        /*numWarps=*/std::nullopt, disableEbarrier);
+        createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt,
+                      disableEbarrier);
         b.replaceOpWithNewOp<LLVM::ReturnOp>(op, ValueRange{});
       } else {
         if (isLoadPartition && hasAbarrierInv)
           createBarrier(b, kAbarrierInvBarrierIdx,
-                        /*numWarps=*/std::nullopt);
-        createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt);
+                        /*numWarps=*/std::nullopt, disableEbarrier);
+        createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt,
+                      disableEbarrier);
         b.replaceOpWithNewOp<LLVM::ReturnOp>(op, ValueRange{});
       }
       });
@@ -350,7 +369,8 @@ static void rewritePartitionRegions(WarpSpecializeOp ws, SmallVector<Block *> &s
 
 static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
                                          const AMD::TargetInfo &targetInfo,
-                                         bool wdraEnabled) {
+                                         bool wdraEnabled,
+                                         bool disableEbarrier) {
   SmallVector<WarpSpecializeOp> wsOps;
   func.walk([&](WarpSpecializeOp op) { wsOps.push_back(op); });
   // Nothing to do. This kernel is not warp specialized.
@@ -378,10 +398,71 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
                                  [](int n) { return n != 4; }))
     return func.emitError("HCU WDRA requires 4 waves per partition");
 
+  SmallVector<ROCDL::HCUAbarrierInitOp> preambleInits;
+  func.walk([&](ROCDL::HCUAbarrierInitOp init) {
+    if (!init->getParentOfType<WarpSpecializeOp>())
+      preambleInits.push_back(init);
+  });
+  SmallVector<Operation *> preambleOps(preambleInits.begin(), preambleInits.end());
+  if (disableEbarrier && !preambleInits.empty()) {
+    auto ws = wsOps.front();
+    if (wsOps.size() != 1 || ws->getBlock() != &func.getBody().front() ||
+        llvm::any_of(preambleInits, [&](auto init) {
+          return init->getBlock() != ws->getBlock() ||
+                 !init->isBeforeInBlock(ws.getOperation());
+        }))
+      return func.emitError("TRITON_DISABLE_EBARRIER=1 requires a straight-line "
+                            "initialization preamble before one warp specialization");
+
+    // Only initial credits may be delegated: no tracked memory operations,
+    // observable arrive results, or barrier uses before the CTA entry join.
+    preambleOps.clear();
+    DenseMap<int64_t, ROCDL::HCUAbarrierInitOp> initializers;
+    unsigned producerWarps = ws.getPartitionNumWarps()[0];
+    for (Operation &op : *ws->getBlock()) {
+      if (&op == ws.getOperation())
+        break;
+      if (isa<ROCDL::HCUAbarrierInitOp, ROCDL::HCUAbarrierArriveOp>(op)) {
+        APInt id;
+        if (!matchPattern(op.getOperand(0), m_ConstantInt(&id)) ||
+            id.isNegative() || id.getZExtValue() >= 16)
+          return op.emitError("TRITON_DISABLE_EBARRIER=1 requires constant "
+                              "initialization barrier IDs in [0, 16)");
+        int64_t slot = id.getZExtValue();
+        if (auto init = dyn_cast<ROCDL::HCUAbarrierInitOp>(op)) {
+          if (!initializers.try_emplace(slot, init).second || init.getCnt() <= 0)
+            return op.emitError("initialization requires distinct barrier IDs "
+                                "and positive arrival counts");
+        } else {
+          auto arrive = cast<ROCDL::HCUAbarrierArriveOp>(op);
+          auto initializer = initializers.find(slot);
+          int64_t count = arrive.getCntAttr().getInt();
+          int64_t total = (count ? count : 1) * producerWarps;
+          // Standard EMPTY pre-arrival completes exactly one initial phase.
+          // Let the initializing wave contribute the existing init count.
+          if (initializer == initializers.end() || !initializer->second ||
+              count < 0 || !arrive.getResult().use_empty() ||
+              total != initializer->second.getCnt())
+            return op.emitError("TRITON_DISABLE_EBARRIER=1 requires one complete "
+                                "initial arrival with unused arrive results");
+          arrive->setAttr("cnt", initializer->second.getCntAttr());
+          initializer->second = {};
+        }
+        preambleOps.push_back(&op);
+        continue;
+      }
+      if (!isPure(&op) && !isa<LLVM::AssumeOp>(op))
+        return op.emitError("TRITON_DISABLE_EBARRIER=1 cannot delegate "
+                            "initialization across memory operations or other "
+                            "side effects before the CTA entry join");
+    }
+  }
+
   // wdra requires all warpgroups to synchronize at the end of the kernel.
   func.walk([&](LLVM::ReturnOp op) {
     TritonLLVMIRRewriter b(op.getLoc(), op);
-    createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt);
+    createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt,
+                  disableEbarrier);
   });
 
   // Before lowering away `ttg.warp_specialize`, lower warp group barriers.
@@ -422,7 +503,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   // Replace the s_barrier in each partition with ebarrier.
   unsigned mmaNumWarps = topo.getTotalConsumerWarps();
   if (failed(rewriteWarpGroupBarriers(func, wsOps, defaultNumWarps,
-                                      mmaNumWarps)))
+                                      mmaNumWarps, disableEbarrier)))
     return failure();
 
   // Attempt to elide captures of trivial computations by hoisting them into the
@@ -460,9 +541,12 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   Block *firstWsOpBlock = firstWsOp.getOperation()->getBlock();
   funcBlocks.insert(firstWsOpBlock->getIterator(), defaultBlock);
   b.setInsertionPointToStart(defaultBlock);
-  createBarrier(b, kSwitchLoopBarrierIdx, /*numWarps=*/std::nullopt);
-  createBarrier(b, kPartitionEndBarrierIdx, /*numWarps=*/std::nullopt);
-  createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt);
+  createBarrier(b, kSwitchLoopBarrierIdx, /*numWarps=*/std::nullopt,
+                disableEbarrier);
+  createBarrier(b, kPartitionEndBarrierIdx, /*numWarps=*/std::nullopt,
+                disableEbarrier);
+  createBarrier(b, kReturnBarrierIdx, /*numWarps=*/std::nullopt,
+                disableEbarrier);
   b.create<LLVM::ReturnOp>(ValueRange());
 
   // Create the switch op in the first block.
@@ -482,27 +566,24 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
   }
   Value wid = b.create<ROCDL::HCUGetWaveIdOp>();
 
-  // Init resets pending arrivals and phase. Elect one producer wave and
-  // rendezvous the preamble partition before any wave can use the barrier.
-  // Preserve each init's program point, including reinitialization lifetimes.
-  SmallVector<ROCDL::HCUAbarrierInitOp> preambleInits;
-  func.walk([&](ROCDL::HCUAbarrierInitOp op) {
-    if (!op->getParentOfType<WarpSpecializeOp>())
-      preambleInits.push_back(op);
-  });
-  for (auto init : preambleInits) {
-    Block *before = init->getBlock();
-    Block *after = before->splitBlock(init->getIterator());
+  // The same elected wave performs init and the full initial arrival in
+  // program order. Native mode publishes both at the existing CTA entry join;
+  // legacy mode keeps its producer joins and per-wave credit contributions.
+  for (Operation *op : preambleOps) {
+    Block *before = op->getBlock();
+    Block *after = before->splitBlock(op->getIterator());
     Block *initialize = b.createBlock(after);
     b.setInsertionPointToEnd(before);
     Value elected = b.icmp_eq(
         wid, b.i32_val((*firstWsOp.getWarpGroupStartIds())[0]));
     b.create<LLVM::CondBrOp>(elected, initialize, after);
-    init->moveBefore(initialize, initialize->end());
+    op->moveBefore(initialize, initialize->end());
     b.setInsertionPointToEnd(initialize);
     b.create<LLVM::BrOp>(after);
     b.setInsertionPointToStart(after);
-    createBarrier(b, kDefaultWarpGroupBarrierIdx, defaultNumWarps);
+    if (!disableEbarrier)
+      createBarrier(b, kDefaultWarpGroupBarrierIdx, defaultNumWarps,
+                    disableEbarrier);
   }
 
   b.setInsertionPointToEnd(header);
@@ -582,7 +663,8 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
 
     ws.getDefaultRegion().walk([&, ws = ws](WarpYieldOp op) mutable {
       TritonLLVMIRRewriter b(op.getLoc(), op);
-      createBarrier(b, kPartitionEndBarrierIdx, /*numWarps=*/std::nullopt);
+      createBarrier(b, kPartitionEndBarrierIdx, /*numWarps=*/std::nullopt,
+                    disableEbarrier);
       b.replaceOpWithNewOp<LLVM::BrOp>(op, op.getOperands(), after);
     });
     after->getParent()->getBlocks().splice(after->getIterator(),
@@ -596,7 +678,7 @@ static LogicalResult lowerWarpSpecialize(LLVM::LLVMFuncOp func,
 
     // Rewrite the partition regions
     SmallVector<Block *> sinkBlocks(ws.getPartitionRegions().size(), nullptr);
-    rewritePartitionRegions(ws, sinkBlocks, targetInfo, topo);
+    rewritePartitionRegions(ws, sinkBlocks, targetInfo, topo, disableEbarrier);
   }
 
   // Reorder basic blocks so that blocks belonging to different branches
@@ -683,10 +765,12 @@ namespace {
 struct HCUConvertWarpSpecializeToLLVM
     : public mlir::triton::impl::HCUConvertWarpSpecializeToLLVMBase<
           HCUConvertWarpSpecializeToLLVM> {
-  explicit HCUConvertWarpSpecializeToLLVM(StringRef targetArch, bool wdraEnabled) {
+  explicit HCUConvertWarpSpecializeToLLVM(StringRef targetArch, bool wdraEnabled,
+                                          bool disableEbarrier) {
 
     this->arch = targetArch.str();
     this->wdraEnabled = wdraEnabled;
+    this->disableEbarrier = disableEbarrier;
   }
 
   void runOnOperation() override {
@@ -719,7 +803,8 @@ struct HCUConvertWarpSpecializeToLLVM
     }
 
     for (LLVM::LLVMFuncOp kernel : kernels)
-      if (failed(lowerWarpSpecialize(kernel, targetInfo, this->wdraEnabled)))
+      if (failed(lowerWarpSpecialize(kernel, targetInfo, this->wdraEnabled,
+                                     this->disableEbarrier)))
         return signalPassFailure();
 
     // Convert GPU dialect to ROCDL dialect
@@ -782,9 +867,11 @@ struct HCUConvertWarpSpecializeToLLVM
 //===----------------------------------------------------------------------===//
 namespace mlir::triton {
 
-  std::unique_ptr<OperationPass<ModuleOp>>
-  createHCUConvertWarpSpecializeToLLVM(StringRef targetArch, bool wdraEnabled) {
-    return std::make_unique<HCUConvertWarpSpecializeToLLVM>(targetArch, wdraEnabled);
-  }
-  
-  } // namespace mlir::triton
+std::unique_ptr<OperationPass<ModuleOp>>
+createHCUConvertWarpSpecializeToLLVM(StringRef targetArch, bool wdraEnabled,
+                                   bool disableEbarrier) {
+  return std::make_unique<HCUConvertWarpSpecializeToLLVM>(
+      targetArch, wdraEnabled, disableEbarrier);
+}
+
+} // namespace mlir::triton

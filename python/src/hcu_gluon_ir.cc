@@ -39,6 +39,10 @@ void init_hcu_gluon_ir(py::handle builder) {
         /*load=*/nullptr, /*store=*/nullptr,
         /*ds=*/self.getBuilder().getI32IntegerAttr(count));
   });
+  bind("create_hcu_s_barrier", [](TritonOpBuilder &self) {
+    enableHcuGluonInlining(self.getContext());
+    self.create<ROCDL::SBarrierOp>();
+  });
   bind("create_hcu_wave_id", [](TritonOpBuilder &self) -> Value {
     // HW_REG_HW_ID1 = 23; extract its five-bit CTA wave index at offset zero.
     constexpr int32_t hwreg = 23 | ((5 - 1) << 11);
