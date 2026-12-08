@@ -310,3 +310,81 @@ def jit(
 
 
 triton.jit = jit
+
+
+# -----------------------------------------------------------------------------
+# `gluon.jit` support
+#
+# FastJITFunction above is intentionally untouched. Gluon support is layered on:
+#   1. FastGluonJITFunction(FastJITFunction, GluonJITFunction): through the MRO
+#      every `super()` in FastJITFunction (fallback / re-init) lands on
+#      GluonJITFunction.
+#   2. FastJITFunction.run (triton >= 3.5) builds its source with the
+#      module-global name `ASTSource`. That name is rebound below to a
+#      dispatcher that returns GluonASTSource for gluon kernels.
+#   3. `gluon_jit` is installed as `gluon.jit` (only the public attribute;
+#      gluon's internal helpers keep the original decorator).
+# -----------------------------------------------------------------------------
+
+_TritonASTSource = ASTSource
+_GluonASTSource = None
+FastGluonJITFunction = None
+gluon_jit = None
+
+try:
+    from triton.experimental import gluon as _gluon
+    from triton.experimental.gluon._runtime import (
+        GluonJITFunction as _GluonJITFunction,
+        GluonASTSource as _GluonASTSource,
+    )
+except ImportError:  # triton without gluon: nothing to do
+    _gluon = None
+
+
+def _dispatch_ast_source(fn, *args, **kwargs):
+    is_gluon = getattr(fn, "is_gluon", None)
+    if is_gluon is not None and is_gluon():
+        return _GluonASTSource(fn, *args, **kwargs)
+    return _TritonASTSource(fn, *args, **kwargs)
+
+
+if _gluon is not None:
+
+    class FastGluonJITFunction(FastJITFunction, _GluonJITFunction):
+        pass
+
+    def gluon_jit(
+        fn: Optional[T] = None,
+        *,
+        version=None,
+        repr: Optional[Callable] = None,
+        launch_metadata: Optional[Callable] = None,
+        do_not_specialize: Optional[Iterable[int]] = None,
+        do_not_specialize_on_alignment: Optional[Iterable[int]] = None,
+        debug: Optional[bool] = None,
+        noinline: Optional[bool] = None,
+    ):
+        """
+        Drop-in replacement of triton.experimental.gluon.jit.
+        """
+
+        def decorator(fn: T):
+            assert callable(fn)
+            return FastGluonJITFunction(
+                fn,
+                version=version,
+                do_not_specialize=do_not_specialize,
+                do_not_specialize_on_alignment=do_not_specialize_on_alignment,
+                debug=debug,
+                noinline=noinline,
+                repr=repr,
+                launch_metadata=launch_metadata,
+            )
+
+        if fn is not None:
+            return decorator(fn)
+        return decorator
+
+    # rebinds the global used by FastJITFunction.run (triton >= 3.5 branch)
+    ASTSource = _dispatch_ast_source
+    _gluon.jit = gluon_jit
