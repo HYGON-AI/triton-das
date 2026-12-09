@@ -135,6 +135,13 @@ auto getMlsInsnGroupAttrMap = []() -> const MlsInsnGroupMap & {
                 MLS_DS_FLAGS_PACK(1, 2, 2, 0), {0, 32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}}
       }
     },
+    // matrix_load_64x32_b8: AT/BN, two consecutive 16x64 LDS fragments.
+    {{32, 64, true, 8, MlsElemBitTyKind::None, MlsInterleaveKind::InterleaveNone, 1},
+      {{32, 64, ROCDL::hcu_matrix_load_64X32_b8::getOperationName(), {0}},
+        {16, 64, ROCDL::hcu_ds_read_matrix_trans_format::getOperationName(),
+                MLS_DS_FLAGS_PACK(1, 3, 1, 0), {0, 1024}}
+      }
+    },
     // matrix_load_128x16_b8: AT/BN(transpose = 1), interleave 0,  mnk required elems tile: [16, 16, 128] -> load tile: [16, 16, 128] -> lds tile: [16, 16, 128]
     {{16, 128, true, 8, MlsElemBitTyKind::None, MlsInterleaveKind::InterleaveNone, 1},
       {{16, 128, ROCDL::hcu_matrix_load_128X16_b8::getOperationName(), {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}},
@@ -408,6 +415,11 @@ SmallVector<std::pair<unsigned, unsigned>> MlsInsn::getMlsElemsTileCandidates(
   llvm::SmallSetVector<std::pair<unsigned, unsigned>, 8> candidatesSet;
   for (const auto &entry : MlsInsnMap) {
     const MlsInsnGroupSelectKey &key = entry.first;
+    // Keep the v1 64x32 byte load explicit until automatic matmul tile
+    // selection has been tuned for its larger non-K extent.
+    if (key.version == 1 && key.transpose && key.elemBitWidth == 8 &&
+        key.nonKTile == 32 && key.kTile == 64)
+      continue;
     bool versionMatched = forEachCompatibleMlsVersion(
         mlsVersion, [&](unsigned compatibleVersion) {
           return key.version == compatibleVersion;
