@@ -24,6 +24,8 @@ using namespace ::mlir::triton::HCU;
 #include "triton/Tools/LayoutUtils.h"
 #include "triton/Tools/LinearLayout.h"
 #include "triton/Tools/Sys/GetEnv.hpp"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/LogicalResult.h"
 #include "llvm/Support/raw_ostream.h"
@@ -302,6 +304,121 @@ bool isNContiguousGlobalLoad(Value value) {
     return false;
   SmallVector<unsigned> order = ttg::getOrder(type);
   return order.size() == 2 && order[0] == 1;
+}
+
+// Return the original K-vectorized b16 operand, preserving its SSA identity.
+static Value getVectorizedKSource(Value value, unsigned kDim) {
+  while (auto convert = value.getDefiningOp<ttg::ConvertLayoutOp>())
+    value = convert.getSrc();
+  auto type = cast<RankedTensorType>(value.getType());
+  auto blocked = dyn_cast_if_present<ttg::BlockedEncodingAttr>(type.getEncoding());
+  Type elem = type.getElementType();
+  if (!blocked || type.getRank() != 2 ||
+      (!elem.isF16() && !elem.isBF16()) || blocked.getOrder()[0] != kDim ||
+      blocked.getSizePerThread()[kDim] < 8)
+    return {};
+  return value;
+}
+
+struct SharedBReuseInfo {
+  unsigned count = 0;
+  bool hasCommonEpilogue = false;
+
+  bool isProfitable(ArrayRef<int64_t> shape, ArrayRef<unsigned> fallback,
+                    ArrayRef<unsigned> candidate,
+                    ArrayRef<int64_t> panelShape) const {
+    if (!count || candidate[0] <= fallback[0] || shape[0] % fallback[0] ||
+        shape[1] % fallback[1])
+      return false;
+    // Bound the accumulator footprint and avoid separate result converts.
+    constexpr int64_t maxPanelRepeats = 2;
+    bool singlePanel = shape[0] == panelShape[0] && shape[1] == panelShape[1];
+    if (!singlePanel &&
+        (!hasCommonEpilogue || shape[0] > maxPanelRepeats * panelShape[0] ||
+         shape[1] > maxPanelRepeats * panelShape[1]))
+      return false;
+    // Compare per-warp operand elements, in units of one K row/column.
+    // Distinct A tiles are paid for at each dot; B uses the common fragment.
+    int64_t savedA = shape[0] / fallback[0] - shape[0] / candidate[0];
+    int64_t extraB = shape[1] / candidate[1] - shape[1] / fallback[1];
+    return savedA * count > extraB;
+  }
+};
+
+// Follow single-use, type-preserving elementwise operations to a common SSA
+// result. Stop before a layout conversion, control-flow edge or escaping use:
+// separate epilogues can outweigh the operand-read savings.
+static Value getEpilogueTail(Value value, Block *block,
+                            DenseMap<Value, Value> &tails) {
+  SmallVector<Value> path;
+  while (value.hasOneUse()) {
+    if (auto it = tails.find(value); it != tails.end()) {
+      value = it->second;
+      break;
+    }
+    Operation *user = *value.getUsers().begin();
+    if (user->getBlock() != block || !user->hasTrait<OpTrait::Elementwise>() ||
+        user->getNumResults() != 1 ||
+        user->getResult(0).getType() != value.getType())
+      break;
+    path.push_back(value);
+    value = user->getResult(0);
+  }
+  for (Value member : path)
+    tails.try_emplace(member, value);
+  return value;
+}
+
+// Analyze the original SSA graph before greedy rewriting changes dot users.
+// Limit the heuristic to the measured reuse depth and contiguous b16 inputs:
+// sharing just the B layout or sharing one B load across control-flow paths
+// does not establish that the B fragment can be reused here.
+static DenseMap<Operation *, SharedBReuseInfo>
+analyzeSharedBReuse(ModuleOp module) {
+  constexpr unsigned minReuse = 8;
+  DenseMap<std::pair<Block *, Value>, SmallVector<tt::DotOp>> groups;
+  module.walk([&](tt::DotOp dot) {
+    auto type = dot.getType();
+    if (!isa_and_nonnull<ttg::BlockedEncodingAttr>(type.getEncoding()) ||
+        ttg::getNumCTAs(type.getEncoding()) != 1 || HCU::getWaspSplitPlan(dot))
+      return;
+    Value a = getVectorizedKSource(dot.getA(), 1);
+    Value b = getVectorizedKSource(dot.getB(), 0);
+    if (!a || !b ||
+        getElementTypeOrSelf(a.getType()) != getElementTypeOrSelf(b.getType()) ||
+        !b.getDefiningOp<tt::LoadOp>())
+      return;
+    groups[{dot->getBlock(), b}].push_back(dot);
+  });
+
+  DenseMap<Operation *, SharedBReuseInfo> reuse;
+  for (const auto &entry : groups) {
+    const auto &dots = entry.second;
+    if (dots.size() < minReuse)
+      continue;
+    auto first = dots.front();
+    DenseSet<Value> distinctA;
+    bool compatible = llvm::all_of(dots, [&](tt::DotOp dot) {
+      return dot.getType() == first.getType() &&
+             dot.getA().getType() == first.getA().getType() &&
+             dot.getB().getType() == first.getB().getType() &&
+             !isChainDotHead(dot, 0) && !isChainDotHead(dot, 1) &&
+             !isChainDotTail(dot) &&
+             distinctA.insert(getVectorizedKSource(dot.getA(), 1)).second;
+    });
+    if (!compatible)
+      continue;
+    DenseMap<Value, Value> tails;
+    Block *block = first->getBlock();
+    Value tail = getEpilogueTail(first.getResult(), block, tails);
+    bool hasCommonEpilogue = llvm::all_of(dots, [&](tt::DotOp dot) {
+      return getEpilogueTail(dot.getResult(), block, tails) == tail;
+    });
+    SharedBReuseInfo info{static_cast<unsigned>(dots.size()), hasCommonEpilogue};
+    for (auto dot : dots)
+      reuse.try_emplace(dot.getOperation(), info);
+  }
+  return reuse;
 }
 
 // Select an explicit LDS staging contract for the MMAC B operand:
@@ -1223,13 +1340,17 @@ class BlockedToMFMA : public OpRewritePattern<tt::DotOp> {
   HCUISAFeature features;
   MmacLayout mmacLayout;  // Added for HCUs
   bool &invalidLayout;
+  const DenseMap<Operation *, SharedBReuseInfo> &sharedBReuse;
 public:
   BlockedToMFMA(MLIRContext *context, int mfmaVersion, int nonKDim, int kPack,
                 MmacLayout mmacLayout, HCUISAFeature features,
-                bool &invalidLayout, PatternBenefit benefit = 1)
+                bool &invalidLayout,
+                const DenseMap<Operation *, SharedBReuseInfo> &sharedBReuse,
+                PatternBenefit benefit = 1)
       : OpRewritePattern(context, benefit), mfmaVersion(mfmaVersion),
         nonKDim(nonKDim), kPack(kPack),
-        features(features), mmacLayout(mmacLayout), invalidLayout(invalidLayout) {}
+        features(features), mmacLayout(mmacLayout), invalidLayout(invalidLayout),
+        sharedBReuse(sharedBReuse) {}
   LogicalResult matchAndRewrite(tt::DotOp dotOp,
                                 PatternRewriter &rewriter) const override {
     using TensorValue = TypedValue<RankedTensorType>;
@@ -1358,16 +1479,17 @@ public:
       if (dsReadMStagingPlan) {
         warpsPerTile = dsReadMStagingPlan->warpsPerTile;
       } else {
-        // Rejecting explicit B staging does not invalidate the accumulator
-        // tiling. Keep complete panels on the already selected warp grid:
-        // generic operand lowering can still prove native matrix reads.
-        // Changing the grid or padding a panel can duplicate MMAC work, so
-        // restore both speculative choices in those cases.
+        // Staging legality and accumulator tiling are independent. Generic
+        // operand lowering can still use complete panels on the same grid.
+        int64_t panelRows = int64_t(tileM) * warpsPerTile[0];
+        int64_t panelCols = int64_t(tileN) * warpsPerTile[1];
         bool keepPanelTiles =
             ttg::getNumCTAs(oldRetType.getEncoding()) == 1 &&
-            warpsPerTile == fallbackWarpsPerTile &&
-            retShape[0] % (tileM * warpsPerTile[0]) == 0 &&
-            retShape[1] % (tileN * warpsPerTile[1]) == 0;
+            retShape[0] % panelRows == 0 && retShape[1] % panelCols == 0 &&
+            (warpsPerTile == fallbackWarpsPerTile ||
+             sharedBReuse.lookup(dotOp.getOperation())
+                 .isProfitable(retShape, fallbackWarpsPerTile, warpsPerTile,
+                               {panelRows, panelCols}));
         if (!keepPanelTiles) {
           tilesPerWarp = std::move(fallbackTilesPerWarp);
           warpsPerTile = std::move(fallbackWarpsPerTile);
@@ -2316,6 +2438,9 @@ struct TritonHCUAccelerateMatmulPass
     RewritePatternSet mfmaPatterns(context);
     bool invalidLayout = false;
     bool unsupportedPacking = false;
+    DenseMap<Operation *, SharedBReuseInfo> sharedBReuse;
+    if (isDsReadMEnabled() && !m->hasAttr(HCU::kWaspPartitionWarpsAttrName))
+      sharedBReuse = analyzeSharedBReuse(m);
     auto features = mlir::triton::HCU::deduceHCUISAFeature(archGenerationName);
     bool supportsMmacLayout = (features & HCUISAFeature::MMAC_LAYOUT) != 0;
     auto mmacLayout = mmacLayoutForce != -1 ? *ttg::symbolizeMmacLayout(mmacLayoutForce) : MmacLayout::MFMA;
@@ -2337,7 +2462,7 @@ struct TritonHCUAccelerateMatmulPass
       }
       mfmaPatterns.add<::BlockedToMFMA>(
           context, getMfmaVersion(isaFamily), matrixInstructionSize, kPack,
-          mmacLayout, features, invalidLayout, /*benefit=*/2);
+          mmacLayout, features, invalidLayout, sharedBReuse, /*benefit=*/2);
       mfmaPatterns.add<::ScaledBlockedToMFMA>(
           context, getMfmaVersion(isaFamily), matrixInstructionSize, kPack,
           mmacLayout, features, /*benefit=*/2);
