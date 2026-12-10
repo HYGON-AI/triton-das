@@ -146,3 +146,37 @@ def test_mmac_rejects_distinct_modes():
             torch.empty((64, 128), device="cuda"), 3, OTHER_MODE=2,
             grid=(1,), num_warps=4,
         )
+
+
+@pytest.mark.parametrize("cluster", [0, 1, 2])
+@pytest.mark.parametrize("arch", ["gfx938", "gfx946"])
+def test_gluon_mmac_cluster_scheduling_options(cluster, arch):
+    from triton._C.libtriton import ir
+    from triton.backends.compiler import GPUTarget
+    from triton.backends.hcu.compiler import HIPBackend
+    from triton.experimental.gluon._runtime import GluonASTSource
+
+    # This compile-only layout kernel isolates option forwarding from MMAC
+    # execution.
+    source = GluonASTSource(
+        mmac_layout_roundtrip_kernel,
+        signature={"OUT": "*fp32", "MODE": "constexpr"},
+        constexprs={"MODE": int(MmacLayout.LIT)},
+    )
+    target = GPUTarget("hip", arch, 64)
+    backend = HIPBackend(target)
+    options = backend.parse_options({
+        "num_warps": 4,
+        "enable_v_mmac_cluster": cluster,
+    })
+    context = ir.context()
+    ir.load_dialects(context)
+    backend.load_dialects(context)
+    mod = source.make_ir(
+        target, options, backend.get_codegen_implementation(options),
+        backend.get_module_map(), context)
+    metadata = dict(options.__dict__, target=target)
+    ttgir = str(backend.gluon_to_ttgir(mod, metadata, options))
+    enabled = str(cluster != 0).lower()
+    assert f"hcu.sched_barrier_before_mmac = {enabled}" in ttgir
+    assert f"hcu.sched_barrier_between_a_b_loads = {enabled}" in ttgir

@@ -828,6 +828,14 @@ class HIPBackend(BaseBackend):
     @staticmethod
     def gluon_to_ttgir(src, metadata, options):
         mod = src
+        # Gluon bypasses make_ttgir, so it must forward the scheduling barriers
+        # implied by enable_v_mmac_cluster as well as the LLVM clustering option.
+        b = ir.builder(mod.context)
+        mmac_cluster_on = int(options.enable_v_mmac_cluster) >= 1
+        mod.set_attr("hcu.sched_barrier_before_mmac",
+                     b.get_bool_attr(mmac_cluster_on))
+        mod.set_attr("hcu.sched_barrier_between_a_b_loads",
+                     b.get_bool_attr(mmac_cluster_on))
         pm = ir.pass_manager(mod.context)
         pm.enable_debug()
 
