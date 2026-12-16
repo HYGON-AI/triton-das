@@ -19,7 +19,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: pr-test-hcu-${{ github.event.pull_request.number }}
+  # 只有 ready hcu 标签事件和 synchronize 共享并发组并互相取消；
+  # 其他标签、opened、reopened 使用独立组，不能取消正在进行的 HCU 测试
+  group: "pr-test-hcu-${{ github.event.pull_request.number }}-${{ ((github.event.action == 'labeled' && github.event.label.name != 'ready hcu') || github.event.action == 'opened' || github.event.action == 'reopened') && github.run_id || 'checks' }}"
   cancel-in-progress: true
 
 env:
@@ -51,29 +53,47 @@ jobs:
             echo "'ready hcu' label is not present; nothing to remove."
           fi
 
+  config:
+    name: read pr-test config
+    # 与 build/test 一样只在打标签事件运行
+    if: github.event.action == 'labeled' && github.event.label.name == 'ready hcu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.read.outputs.image }}
+    steps:
+      - name: 检出目标分支配置
+        uses: actions/checkout@v4
+        with:
+          # 从 PR 的目标分支读取镜像配置，不能使用 PR head 中的配置
+          ref: ${{ github.event.pull_request.base.ref }}
+          sparse-checkout: .github/ci
+          persist-credentials: false
+
+      - name: 读取 DTK 镜像
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source .github/ci/pr-test-hcu.env
+          [[ -n "${DTK_IMAGE:-}" ]] || {
+            echo "DTK_IMAGE is not set in .github/ci/pr-test-hcu.env" >&2
+            exit 1
+          }
+          echo "image=${DTK_IMAGE}" >> "$GITHUB_OUTPUT"
+
   build:
-    name: build (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
+    name: build
+    needs: config
     # 只有本次事件是新打上 ready hcu 标签时才跑；synchronize 等事件不会执行 PR 代码
     if: github.event.action == 'labeled' && github.event.label.name == 'ready hcu'
     # 编译不占卡, 使用 hygon-build 池
     runs-on: hygon-build
     timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - dtk_version: "26.10"
-            pip_index_suffix: nightly/dtk2610/+simple/
-            torch_version: "2.13.0"
-            py_version: "3.12"
-            aicc_major: "2.0.0"
-    env:
-      TORCH_VERSION: ${{ matrix.torch_version }}
-      DTK_VERSION: ${{ matrix.dtk_version }}
-      AICC_MAJOR: ${{ matrix.aicc_major }}
     container:
       # DTK 基础镜像, 自带 /opt/dtk; 设备与共享内存由 ARC job 模板注入
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-rockylinux8.6-py${{ matrix.py_version }}
+      image: ${{ vars.HARBOR_SITE }}/${{ needs.config.outputs.image }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -83,13 +103,18 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: 配置内网 pip 源
+      - name: 校验 PR head 与事件一致
         shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          {
-            echo "PIP_INDEX_URL=${PYPI_URL}/${{ matrix.pip_index_suffix }}"
-            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
-          } >> "${GITHUB_ENV}"
+          set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          if [[ "${actual_head}" != "${EXPECTED_HEAD}" ]]; then
+            echo "PR head changed after event: expected ${EXPECTED_HEAD}, got ${actual_head}" >&2
+            exit 1
+          fi
+          echo "PR head ${actual_head} matches event"
 
       - name: 合入最新目标分支
         shell: bash
@@ -103,27 +128,14 @@ jobs:
               merge --no-edit "${target_sha}"
           echo "Integrated ${BASE_REF} ${target_sha}"
 
-      - name: 安装 AICC
+      - name: 构建 wheel
         shell: bash
-        run: |
-          wget ${{ env.RESOURCE_SERVER_URL }}/ai_cc/Nightly/hcu_llvm_installer.sh
-          bash hcu_llvm_installer.sh --major ${AICC_MAJOR}
-
-      - name: 安装 torch (编译前置依赖)
-        shell: bash
-        run: pip install --no-cache-dir torch==${TORCH_VERSION} patchelf==0.17.2.4 wheel
-
-      - name: 编译 manylinux wheel
-        shell: bash
-        run: |
-          # shellcheck disable=SC1091
-          source /opt/dtk/env.sh
-          bash scripts/hcu/build_hcu_wheel.sh
+        run: bash .github/ci/pr-test-hcu.sh build
 
       - name: 上传 wheel
         uses: actions/upload-artifact@v4
         with:
-          name: triton-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          name: triton-hcu-wheel
           path: dist/*manylinux*.whl
           if-no-files-found: error
 
@@ -132,97 +144,65 @@ jobs:
         run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
 
   test:
-    name: test (dtk${{ matrix.dtk_version }}, torch${{ matrix.torch_version }})
-    needs: build
+    name: test
+    needs: [config, build]
     # 测试套件均为单卡用例；test_hcutuner 的 4 进程用例显式共用同一张卡，
     # 无需多卡池
     runs-on: hygon-bw1100-1card
     timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - dtk_version: "26.10"
-            pip_index_suffix: nightly/dtk2610/+simple/
-            torch_version: "2.13.0"
-            py_version: "3.12"
-            aicc_major: "2.0.0"
-    env:
-      TORCH_VERSION: ${{ matrix.torch_version }}
-      DTK_VERSION: ${{ matrix.dtk_version }}
-      AICC_MAJOR: ${{ matrix.aicc_major }}
     container:
       # DTK 基础镜像, 自带 /opt/dtk; 设备由 ARC job 模板注入
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk_version }}-rockylinux8.6-py${{ matrix.py_version }}
+      image: ${{ vars.HARBOR_SITE }}/${{ needs.config.outputs.image }}
     steps:
       - name: Checkout 测试用例
         uses: actions/checkout@v4
         with:
           # base 仓库中的 PR head ref, 兼容 fork PR
           ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
           persist-credentials: false
 
-      - name: 配置内网 pip 源
+      - name: 校验 PR head 与事件一致
         shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
-          {
-            echo "PIP_INDEX_URL=${PYPI_URL}/${{ matrix.pip_index_suffix }}"
-            echo "PIP_TRUSTED_HOST=${PYPI_URL#*://}"
-          } >> "${GITHUB_ENV}"
+          set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          if [[ "${actual_head}" != "${EXPECTED_HEAD}" ]]; then
+            echo "PR head changed after event: expected ${EXPECTED_HEAD}, got ${actual_head}" >&2
+            exit 1
+          fi
+          echo "PR head ${actual_head} matches event"
 
-      - name: 安装 AICC
+      - name: 合入最新目标分支
         shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          wget ${{ env.RESOURCE_SERVER_URL }}/ai_cc/Nightly/hcu_llvm_installer.sh
-          bash hcu_llvm_installer.sh --major ${AICC_MAJOR}
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          target_sha="$(git rev-parse "origin/${BASE_REF}")"
+          git -c user.name='Triton CI' -c user.email='ci@localhost' \
+              merge --no-edit "${target_sha}"
+          echo "Integrated ${BASE_REF} ${target_sha}"
 
       - name: 下载 wheel
         uses: actions/download-artifact@v4
         with:
-          name: triton-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}-py${{ matrix.py_version }}
+          name: triton-hcu-wheel
           path: dist
 
-      - name: 安装 torch 与测试依赖
-        # 安装编译 job 产出的 manylinux wheel, 保证测试对象与发布产物一致
-        shell: bash
-        run: |
-          set -euo pipefail
-          # shellcheck disable=SC1091
-          source /opt/dtk/env.sh
-          pip install --no-cache-dir --force-reinstall --no-deps dist/*manylinux*.whl
-          pip install --no-cache-dir -r python/test-requirements.txt \
-            -i https://mirrors.cloud.tencent.com/pypi/simple/ \
-            --trusted-host mirrors.cloud.tencent.com
-          pip install --no-cache-dir torch==${TORCH_VERSION} \
-            numpy==2.1.0 patchelf==0.17.2.4 \
-            "amdsmi==1.0.0+630c16a6.dirty"
-
       - name: 运行 HCU 回归与测试
-        env:
-          PYTHON: python3
-          PYTHONIOENCODING: utf-8
-          PYTHONUNBUFFERED: "1"
-          # junit_family=xunit1 才会在 testcase 上带 file/line, PR 上的注解才能落到代码行
-          PYTEST_ADDOPTS: -o junit_family=xunit1
         shell: bash
-        run: |
-          # shellcheck disable=SC1091
-          source /opt/dtk/env.sh
-          mkdir -p reports
-          status=0
-          bash third_party/hcu/test/regression.sh \
-            --junitxml=reports/junit-regression.xml || status=1
-          python3 -m pytest -s third_party/hcu/test/test_fast_jit.py \
-            --junitxml=reports/junit-fast-jit.xml || status=1
-          exit $status
+        run: bash .github/ci/pr-test-hcu.sh test
 
       - name: 上传 JUnit XML
         # 测试失败也要把（残缺的）报告传上去，否则 PR 上看不到结果
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          # 分片之间名字必须不同，否则 upload-artifact@v4 会 409 冲突
-          name: junit-dtk${{ matrix.dtk_version }}-torch${{ matrix.torch_version }}
+          name: junit-hcu
           path: reports/*.xml
           if-no-files-found: error
 
