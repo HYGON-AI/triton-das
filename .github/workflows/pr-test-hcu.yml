@@ -1,0 +1,244 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+
+name: PR Test (HCU)
+
+on:
+  # pull_request_target 在 base 仓库上下文运行, fork PR 才能读取仓库/组织变量
+  pull_request_target:
+    branches:
+      - "release/**"
+      - staging
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - labeled
+
+permissions:
+  contents: read
+
+concurrency:
+  # 只有 ready hcu 标签事件和 synchronize 共享并发组并互相取消；
+  # 其他标签、opened、reopened 使用独立组，不能取消正在进行的 HCU 测试
+  group: "pr-test-hcu-${{ github.event.pull_request.number }}-${{ ((github.event.action == 'labeled' && github.event.label.name != 'ready hcu') || github.event.action == 'opened' || github.event.action == 'reopened') && github.run_id || 'checks' }}"
+  cancel-in-progress: true
+
+env:
+  PYPI_URL: ${{ vars.PYPI_URL }}
+  RESOURCE_SERVER_URL: ${{ vars.RESOURCE_SERVER_URL }}
+
+jobs:
+  revoke:
+    name: revoke ready hcu
+    # 新提交 push 后自动撤销 ready hcu，要求维护者复审最新 commit 后重新打标签
+    if: github.event.action == 'synchronize'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: 移除 ready hcu 标签
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          labels="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels" --jq '.[].name')"
+          if grep -qxF 'ready hcu' <<<"${labels}"; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/ready%20hcu"
+            echo "Removed 'ready hcu' label; new commits require a new label."
+          else
+            echo "'ready hcu' label is not present; nothing to remove."
+          fi
+
+  config:
+    name: read pr-test config
+    # 与 build/test 一样只在打标签事件运行
+    if: github.event.action == 'labeled' && github.event.label.name == 'ready hcu'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      image: ${{ steps.read.outputs.image }}
+    steps:
+      - name: 检出目标分支配置
+        uses: actions/checkout@v4
+        with:
+          # 从 PR 的目标分支读取镜像配置，不能使用 PR head 中的配置
+          ref: ${{ github.event.pull_request.base.ref }}
+          sparse-checkout: .github/ci
+          persist-credentials: false
+
+      - name: 读取 DTK 镜像
+        id: read
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source .github/ci/pr-test-hcu.env
+          [[ -n "${DTK_IMAGE:-}" ]] || {
+            echo "DTK_IMAGE is not set in .github/ci/pr-test-hcu.env" >&2
+            exit 1
+          }
+          echo "image=${DTK_IMAGE}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build
+    needs: config
+    # 只有本次事件是新打上 ready hcu 标签时才跑；synchronize 等事件不会执行 PR 代码
+    if: github.event.action == 'labeled' && github.event.label.name == 'ready hcu'
+    # 编译不占卡, 使用 hygon-build 池
+    runs-on: hygon-build
+    timeout-minutes: 180
+    container:
+      # DTK 基础镜像, 自带 /opt/dtk; 设备与共享内存由 ARC job 模板注入
+      image: ${{ vars.HARBOR_SITE }}/${{ needs.config.outputs.image }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # base 仓库中的 PR head ref, 兼容 fork PR
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验 PR head 与事件一致
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          if [[ "${actual_head}" != "${EXPECTED_HEAD}" ]]; then
+            echo "PR head changed after event: expected ${EXPECTED_HEAD}, got ${actual_head}" >&2
+            exit 1
+          fi
+          echo "PR head ${actual_head} matches event"
+
+      - name: 合入最新目标分支
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          target_sha="$(git rev-parse "origin/${BASE_REF}")"
+          git -c user.name='Triton CI' -c user.email='ci@localhost' \
+              merge --no-edit "${target_sha}"
+          echo "Integrated ${BASE_REF} ${target_sha}"
+
+      - name: 构建 wheel
+        shell: bash
+        run: bash .github/ci/pr-test-hcu.sh build
+
+      - name: 上传 wheel
+        uses: actions/upload-artifact@v4
+        with:
+          name: triton-hcu-wheel
+          path: dist/*manylinux*.whl
+          if-no-files-found: error
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
+
+  test:
+    name: test
+    needs: [config, build]
+    # 测试套件均为单卡用例；test_hcutuner 的 4 进程用例显式共用同一张卡，
+    # 无需多卡池
+    runs-on: hygon-bw1100-1card
+    timeout-minutes: 120
+    container:
+      # DTK 基础镜像, 自带 /opt/dtk; 设备由 ARC job 模板注入
+      image: ${{ vars.HARBOR_SITE }}/${{ needs.config.outputs.image }}
+    steps:
+      - name: Checkout 测试用例
+        uses: actions/checkout@v4
+        with:
+          # base 仓库中的 PR head ref, 兼容 fork PR
+          ref: refs/pull/${{ github.event.pull_request.number }}/head
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 校验 PR head 与事件一致
+        shell: bash
+        env:
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          actual_head="$(git rev-parse HEAD)"
+          if [[ "${actual_head}" != "${EXPECTED_HEAD}" ]]; then
+            echo "PR head changed after event: expected ${EXPECTED_HEAD}, got ${actual_head}" >&2
+            exit 1
+          fi
+          echo "PR head ${actual_head} matches event"
+
+      - name: 合入最新目标分支
+        shell: bash
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
+          target_sha="$(git rev-parse "origin/${BASE_REF}")"
+          git -c user.name='Triton CI' -c user.email='ci@localhost' \
+              merge --no-edit "${target_sha}"
+          echo "Integrated ${BASE_REF} ${target_sha}"
+
+      - name: 下载 wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: triton-hcu-wheel
+          path: dist
+
+      - name: 运行 HCU 回归与测试
+        shell: bash
+        run: bash .github/ci/pr-test-hcu.sh test
+
+      - name: 上传 JUnit XML
+        # 测试失败也要把（残缺的）报告传上去，否则 PR 上看不到结果
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-hcu
+          path: reports/*.xml
+          if-no-files-found: error
+
+      - name: 清理 workspace
+        if: always()
+        run: rm -rf "${GITHUB_WORKSPACE}"/* "${GITHUB_WORKSPACE}"/.[!.]* || true
+
+  report:
+    name: report (junit)
+    needs: [build, test]
+    # 测试真的跑过（成功或失败）才发布；未打 ready hcu 标签时 test 被 skip，这里也跳过
+    if: >-
+      always() &&
+      (needs.test.result == 'success' || needs.test.result == 'failure')
+    # 必须有 Docker 才能跑 EnricoMi（Docker action）；public 仓库的托管 runner 免费
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # 写权限只给这个不执行 PR 代码的 job
+    permissions:
+      contents: read
+      actions: read
+      checks: write
+      pull-requests: write
+    steps:
+      - name: 下载各分片的 JUnit XML
+        # 测试在 pytest 之前就崩了（没有 XML）时不让发布 job 再报一次红
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: junit-*
+          merge-multiple: true
+          path: reports
+
+      - name: 把测试结果发布到 PR
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/*.xml
+          comment_title: HCU 测试结果
+          check_name: HCU 测试结果
