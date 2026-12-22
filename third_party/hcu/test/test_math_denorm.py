@@ -3,6 +3,7 @@ import torch
 
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 
 def is_hcu():
@@ -25,6 +26,8 @@ def math_kernel(X, Y, N: tl.constexpr, OP: tl.constexpr, B: tl.constexpr):
         y = tl.exp2(x)
     elif OP == "rsqrt":
         y = tl.rsqrt(x)
+    elif OP == "libdevice_rsqrt":
+        y = libdevice.rsqrt(x)
     tl.store(Y + i, y, i < N)
 
 
@@ -60,6 +63,18 @@ def test_math_ftz_option(op, flush_denorm):
         expected = torch.tensor([0., 0., 0., 1.])
     else:
         expected = torch.tensor([float("inf"), float("inf"), float("inf"), 1.])
+    torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("flush_denorm", [None, False, True])
+def test_libdevice_rsqrt_ftz_option(flush_denorm):
+    # Transfer integer bits to the GPU before viewing them as FP32 so CPU DAZ
+    # cannot flush the input. rsqrt(2**-148) = 2**74, exactly representable.
+    x = torch.tensor([2, 0x3F800000], dtype=torch.int32).cuda().view(torch.float32)
+    out = torch.empty_like(x)
+    options = {} if flush_denorm is None else {"allow_flush_denorm": flush_denorm}
+    math_kernel[(1,)](x, out, x.numel(), "libdevice_rsqrt", 256, **options)
+    expected = torch.tensor([float("inf") if flush_denorm else 2.0**74, 1.0])
     torch.testing.assert_close(out.cpu(), expected, rtol=0, atol=0)
 
 
