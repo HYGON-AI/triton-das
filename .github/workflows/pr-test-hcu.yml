@@ -188,7 +188,7 @@ jobs:
           echo "Integrated ${BASE_REF} ${target_sha}"
 
       - name: 下载 wheel
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: triton-hcu-wheel
           path: dist
@@ -230,7 +230,7 @@ jobs:
       - name: 下载各分片的 JUnit XML
         # 测试在 pytest 之前就崩了（没有 XML）时不让发布 job 再报一次红
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: junit-*
           merge-multiple: true
