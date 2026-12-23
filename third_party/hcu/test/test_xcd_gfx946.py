@@ -101,8 +101,7 @@ def test_invalid_metadata(fields, error):
         _pack_xcd_metadata(XCDLaunchMetadata(**fields))
 
 
-@pytest.mark.parametrize("with_extension", [False, True], ids=["missing", "present"])
-def test_launch_with_optional_xcd_runtime_extension(monkeypatch, with_extension):
+def _install_launch_stub(monkeypatch, with_extension):
     """Exercise the real launcher and header ABI with a host-only HIP stub.
 
     Only dynamic-library lookup and HIP execution are stubbed in this test's
@@ -142,6 +141,31 @@ static hipError_t stub_launch(hipFunction_t function,
     ++*calls;
     return hipSuccess;
 }
+static hipError_t stub_launch_ex(const HIP_LAUNCH_CONFIG *config, hipFunction_t function,
+                                 void **params, void **extra) {
+    unsigned int *out = (unsigned int *)(uintptr_t)*(hipDeviceptr_t *)params[0];
+    out[0] = config->gridDimX;
+    out[1] = config->numAttrs;
+    for (unsigned int i = 0; i < config->numAttrs; ++i) {
+        const hipLaunchAttribute *attr = &config->attrs[i];
+        switch (attr->id) {
+        case hipLaunchAttributeProgrammaticStreamSerialization:
+            out[2] = attr->val.programmaticStreamSerializationAllowed;
+            break;
+        case hipLaunchAttributeCooperative:
+            out[3] = attr->val.cooperative;
+            break;
+        case hipLaunchAttributeClusterDimension:
+            out[4] = attr->val.clusterDim.x;
+            out[5] = attr->val.clusterDim.y;
+            out[6] = attr->val.clusterDim.z;
+            break;
+        default:
+            return hipErrorInvalidValue;
+        }
+    }
+    return hipSuccess;
+}
 static hipError_t stub_multidie(hipFunction_t function,
     unsigned int gx, unsigned int gy, unsigned int gz,
     unsigned int bx, unsigned int by, unsigned int bz,
@@ -166,6 +190,7 @@ static hipError_t stub_get_proc(const char *name, void **ptr, int version,
     if (!strcmp(name, "hipGetLastError")) *ptr = (void *)stub_last_error;
     else if (!strcmp(name, "hipGetErrorString")) *ptr = (void *)stub_error_string;
     else if (!strcmp(name, "hipPointerGetAttribute")) *ptr = (void *)stub_pointer;
+    else if (!strcmp(name, "hipDrvLaunchKernelEx")) *ptr = (void *)stub_launch_ex;
     else if (!strcmp(name, "hipModuleLaunchKernel") ||
              !strcmp(name, "hipModuleLaunchCooperativeKernel")) *ptr = (void *)stub_launch;
     return *ptr ? hipSuccess : hipErrorNotSupported;
@@ -199,6 +224,27 @@ static void *stub_dlsym(void *handle, const char *name) {
 
     monkeypatch.setattr(hcu_driver, "_get_path_to_hip_runtime_dylib", lambda: "test-only-hip-stub")
     monkeypatch.setattr(hcu_driver, "compile_module_from_src", compile_with_stub)
+
+
+@pytest.mark.parametrize("cooperative", [False, True])
+@pytest.mark.parametrize("pdl,num_ctas", [(True, 1), (True, 2), (False, 2)])
+def test_extended_launch_attributes(monkeypatch, cooperative, pdl, num_ctas):
+    _install_launch_stub(monkeypatch, with_extension=False)
+    launcher = hcu_driver.HCULauncher(
+        SimpleNamespace(constants={}, signature={(0,): "*i32"}),
+        SimpleNamespace(warp_size=64, launch_cooperative_grid=cooperative, launch_pdl=pdl, num_ctas=num_ctas,
+                        profile_scratch_size=0, profile_scratch_align=1),
+    )
+    output = (ctypes.c_uint * 7)()
+    launcher(3, 1, 1, 0, 0, (1, num_ctas, 0), None, None, None, ctypes.addressof(output))
+    dims = (num_ctas, 1, 1) if num_ctas > 1 else (0, 0, 0)
+    count = sum((pdl, cooperative, num_ctas > 1))
+    assert tuple(output) == (3 * num_ctas, count, pdl, cooperative, *dims)
+
+
+@pytest.mark.parametrize("with_extension", [False, True], ids=["missing", "present"])
+def test_launch_with_optional_xcd_runtime_extension(monkeypatch, with_extension):
+    _install_launch_stub(monkeypatch, with_extension)
     launcher = hcu_driver.HCULauncher(
         SimpleNamespace(constants={}, signature={(0,): "*i32"}),
         SimpleNamespace(warp_size=64, launch_cooperative_grid=False,

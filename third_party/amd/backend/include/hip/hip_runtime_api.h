@@ -1610,6 +1610,8 @@ typedef enum hipLaunchAttributeID {
   hipLaunchAttributeAccessPolicyWindow = 1,     ///< Valid for Streams, graph nodes, launches
   hipLaunchAttributeCooperative = 2,            ///< Valid for graph nodes, launches
   hipLaunchAttributeSynchronizationPolicy = 3,  ///< Valid for streams
+  hipLaunchAttributeClusterDimension = 4,       ///< Valid for graph nodes and launches
+  hipLaunchAttributeProgrammaticStreamSerialization = 6,  ///< DTK: valid for launches
   hipLaunchAttributePriority = 8,               ///< Valid for graph node, streams, launches
   hipLaunchAttributeMemSyncDomainMap = 9,       ///< Valid for streams, graph nodes, launches
   hipLaunchAttributeMemSyncDomain = 10,         ///< Valid for streams, graph nodes, launches
@@ -1622,6 +1624,10 @@ typedef enum hipLaunchAttributeID {
  */
 typedef union hipLaunchAttributeValue {
   char pad[64];  ///< 64 byte padding
+  struct {
+    unsigned int x, y, z;
+  } clusterDim;
+  int programmaticStreamSerializationAllowed;  ///< DTK: allow early scheduling of a dependent grid.
   hipAccessPolicyWindow
       accessPolicyWindow;  ///< Value of launch attribute ::hipLaunchAttributeAccessPolicyWindow.
   int cooperative;         ///< Value of launch attribute ::hipLaunchAttributeCooperative. Indicates
