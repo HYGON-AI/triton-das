@@ -241,7 +241,7 @@ FLOAT_PACK_FUNCTION = {
     "fp64": "pack_fp64",
 }
 
-_BASE_ARGS_FORMAT = "piiiKKOOOOOOO"
+_BASE_ARGS_FORMAT = "ppiiiKKOOOOOOO"
 
 # Keep vendor constants/packing together and separate from generic launch code.
 _XCD_MODE_BLOCK, _XCD_MODE_LINEAR, _XCD_MODE_FIXED = 0, 1, 2
@@ -523,7 +523,7 @@ static inline void gpuAssert(hipError_t code, const char *file, int line)
 
 #define HIP_CHECK(ans) {{ gpuAssert((ans), __FILE__, __LINE__); }}
 
-static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int launch_cooperative_grid, int shared_memory, hipStream_t stream, hipFunction_t function, hipDeviceptr_t global_scratch, hipDeviceptr_t profile_scratch, hipLaunchMultiDieConfig *xcd_metadata{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
+static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas, int launch_cooperative_grid, int launch_pdl, int shared_memory, hipStream_t stream, hipFunction_t function, hipDeviceptr_t global_scratch, hipDeviceptr_t profile_scratch, hipLaunchMultiDieConfig *xcd_metadata{', ' + arg_decls if len(arg_decls) > 0 else ''}) {{
   if (gridX * gridY * gridZ == 0)
     return;
   void *params[] = {{ {', '.join(params)} }};
@@ -540,28 +540,40 @@ static void _launch(int gridX, int gridY, int gridZ, int num_warps, int num_ctas
                        shared_memory, stream, params, 0, xcd_metadata));
     return;
   }}
-  if(num_ctas > 1) {{
+  if (launch_pdl || num_ctas > 1) {{
     if (!hipSymbolTable.hipDrvLaunchKernelEx) {{
         PyErr_SetString(PyExc_RuntimeError, "missing hipDrvLaunchKernelEx symbol; please update HIP runtime");
         return;
     }}
 
-    hipLaunchAttribute attributes[2];
-    // Attribute0: Cluster dimensions
-    attributes[0].id = 4;
-    int *cluster_dims = (int*)attributes[0].val.pad;
-    cluster_dims[0] = num_ctas;
-    cluster_dims[1] = 1;
-    cluster_dims[2] = 1;
-    // Attribute1: Cooperative launch
-    attributes[1].id = hipLaunchAttributeCooperative;
-    attributes[1].val.cooperative = launch_cooperative_grid;
+    hipLaunchAttribute attributes[3] = {{0}};
+    unsigned int num_attrs = 0;
+    if (launch_pdl) {{
+      hipLaunchAttribute *attr = &attributes[num_attrs++];
+      attr->id = hipLaunchAttributeProgrammaticStreamSerialization;
+      attr->val.programmaticStreamSerializationAllowed = 1;
+    }}
+
+    if (num_ctas > 1) {{
+      hipLaunchAttribute *attr = &attributes[num_attrs++];
+      attr->id = hipLaunchAttributeClusterDimension;
+      attr->val.clusterDim.x = num_ctas;
+      attr->val.clusterDim.y = 1;
+      attr->val.clusterDim.z = 1;
+    }}
+
+    // Non-PDL cluster launches historically pass Cooperative even when disabled.
+    if (launch_cooperative_grid || (!launch_pdl && num_ctas > 1)) {{
+        hipLaunchAttribute *attr = &attributes[num_attrs++];
+        attr->id = hipLaunchAttributeCooperative;
+        attr->val.cooperative = launch_cooperative_grid;
+    }}
 
     HIP_LAUNCH_CONFIG config = {{
         gridX * num_ctas, gridY, gridZ, // Grid size
         {warp_size} * num_warps, 1, 1, // Block size
         shared_memory, stream,
-        attributes, 2 // Number of attributes
+        attributes, num_attrs
     }};
     HIP_CHECK(hipSymbolTable.hipDrvLaunchKernelEx(&config, function, params, 0));
     return;
@@ -665,7 +677,7 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   int gridX, gridY, gridZ;
   uint64_t _stream;
   uint64_t _function;
-  int launch_cooperative_grid;
+  int launch_cooperative_grid, launch_pdl;
   PyObject *global_scratch_obj = NULL;
   PyObject *profile_scratch_obj = NULL;
   PyObject *launch_enter_hook = NULL;
@@ -674,7 +686,7 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   PyObject *launch_metadata = NULL;
   PyObject *xcd_metadata_obj = Py_None;
   {' '.join([f"{_extracted_type(ty)} _arg{i}; " for i, ty in signature.items()])}
-  if(!PyArg_ParseTuple(args, \"{format}\", &launch_cooperative_grid,
+  if(!PyArg_ParseTuple(args, \"{format}\", &launch_cooperative_grid, &launch_pdl,
                                            &gridX, &gridY, &gridZ, &_stream, &_function,
                                            &global_scratch_obj, &profile_scratch_obj,
                                            &kernel_metadata, &launch_metadata,
@@ -758,7 +770,7 @@ static PyObject* launch(PyObject* self, PyObject* args) {{
   {newline.join(tensor_desc_decls)}
   {newline.join(ptr_decls)}
   {newline.join(float_storage_decls)}
-  _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid, shared_memory, (hipStream_t)_stream, (hipFunction_t)_function, (hipDeviceptr_t)global_scratch, (hipDeviceptr_t)profile_scratch, xcd_metadata_obj == Py_None ? NULL : &xcd_metadata{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
+  _launch(gridX, gridY, gridZ, num_warps, num_ctas, launch_cooperative_grid, launch_pdl, shared_memory, (hipStream_t)_stream, (hipFunction_t)_function, (hipDeviceptr_t)global_scratch, (hipDeviceptr_t)profile_scratch, xcd_metadata_obj == Py_None ? NULL : &xcd_metadata{', ' + ', '.join(internal_args_list) if len(internal_args_list) > 0 else ''});
   if (PyErr_Occurred())
     return NULL;
 
@@ -918,6 +930,7 @@ class HCULauncher(object):
         constants = {arg_idx(idx): value for idx, value in constants.items()}
         signature = {idx: value for idx, value in src.signature.items()}
         tensordesc_meta = getattr(metadata, "tensordesc_meta", None)
+        self.launch_pdl = getattr(metadata, "launch_pdl", False)
         src = make_launcher(constants, signature, metadata.warp_size, tensordesc_meta)
         mod = compile_module_from_src(src=src, name="__triton_launcher", include_dirs=include_dirs)
         self.launch = wrap_handle_tensordesc(mod.launch, signature, tensordesc_meta)
@@ -930,6 +943,8 @@ class HCULauncher(object):
     def __call__(self, gridX, gridY, gridZ, stream, function, *args, xcd_metadata=None):
         packed_xcd = None
         if xcd_metadata is not None:
+            if self.launch_pdl:
+                raise ValueError("The current HCU launcher cannot combine xcd_metadata with launch_pdl=True")
             packed_xcd = _pack_xcd_metadata(xcd_metadata)
             if any(type(n) is not int or not 0 <= n <= 0x7fffffff for n in (gridX, gridY, gridZ)):
                 raise ValueError("XCD grid must contain three nonnegative C int values")
@@ -946,7 +961,7 @@ class HCULauncher(object):
         profile_scratch = allocate_scratch(self.profile_scratch_size, self.profile_scratch_align,
                                            _allocation._profile_allocator)
 
-        self.launch(self.launch_cooperative_grid, gridX, gridY, gridZ, stream, function, global_scratch,
+        self.launch(self.launch_cooperative_grid, self.launch_pdl, gridX, gridY, gridZ, stream, function, global_scratch,
                     profile_scratch, *args[:4], packed_xcd, *args[4:])
 
 
