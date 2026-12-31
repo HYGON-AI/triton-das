@@ -125,10 +125,16 @@ bool isChainDotTail(mlir::triton::DotOpInterface dotOp);
 // to a wider type: BF16 or FP16 for target before CDNA4.
 // for CDNA3, we have optimized sequence that can combine scale during the
 // conversion
-SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
-                                    bool toFp16, Value packedVec,
-                                    mlir::triton::AMD::ISAFamily isaFamily,
-                                    Value scale = nullptr);
+SmallVector<Value>
+upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op, bool toFp16,
+                Value packedVec, const mlir::triton::AMD::TargetInfo &targetInfo,
+                Value scale = nullptr);
+
+// HCU gfx946 accepts a raw E8M0 byte rather than a float scale operand.
+SmallVector<Value, 4>
+upcast8xMxfp4ToBf16_HCU(RewriterBase &rewriter, Location loc,
+                       ArrayRef<Value> xVals, int idx, Value scale,
+                       bool scaleInBf16Exponent = false);
 
 template <typename ConvertOp>
 SmallVector<Value, 4>

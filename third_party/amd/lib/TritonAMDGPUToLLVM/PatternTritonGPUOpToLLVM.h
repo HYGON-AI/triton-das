@@ -49,7 +49,8 @@ void populateSPMDOpToLLVMPattern(LLVMTypeConverter &typeConverter,
                                  PatternBenefit benefit);
 void populateTritonAMDGPUToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                         RewritePatternSet &patterns,
-                                        PatternBenefit benefit);
+                                        PatternBenefit benefit,
+                                        bool useHcuFp4ToBf16 = false);
 
 void populateUpcastMXFPToLLVMPatterns(LLVMTypeConverter &typeConverter,
                                       RewritePatternSet &patterns,

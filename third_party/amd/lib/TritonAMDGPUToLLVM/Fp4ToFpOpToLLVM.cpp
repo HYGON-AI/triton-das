@@ -46,9 +46,8 @@ public:
         Value v = xVals[i + j];
         packedVec = b.insert_element(packedVec, v, b.i32_val(j));
       }
-      auto isa = targetInfo.getISAFamily();
       SmallVector<Value> upcast =
-          upcast8xMxfp4_SW(rewriter, op, toFp16, packedVec, isa);
+          upcast8xMxfp4_SW(rewriter, op, toFp16, packedVec, targetInfo);
       results.append(upcast.begin(), upcast.end());
     }
 

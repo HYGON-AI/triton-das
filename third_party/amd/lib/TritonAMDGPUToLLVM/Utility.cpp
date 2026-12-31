@@ -742,9 +742,40 @@ bool isChainDotTail(tt::DotOpInterface dotOp) {
   return false;
 }
 
-SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
-                                    bool toFp16, Value packedVec,
-                                    ISAFamily isaFamily, Value scale) {
+SmallVector<Value, 4>
+upcast8xMxfp4ToBf16_HCU(RewriterBase &rewriter, Location loc,
+                       ArrayRef<Value> xVals, int idx, Value scale,
+                       bool scaleInBf16Exponent) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value packed = b.undef(vec_ty(i8_ty, 4));
+  for (int byte : llvm::seq(4))
+    packed = b.insert_element(packed, xVals[idx + byte], b.i32_val(byte));
+  packed = b.bitcast(packed, i32_ty);
+
+  if (scaleInBf16Exponent) {
+    // ScaledUpcastFp4Op receives E8M0 already shifted into BF16 bits [14:7].
+    scale = b.lshr(b.bitcast(scale, i16_ty), b.i16_val(7));
+    scale = b.trunc(i8_ty, scale);
+  }
+  Value scaleData = b.zext(i32_ty, scale);
+
+  SmallVector<Value, 4> results;
+  auto resultType = vec_ty(i16_ty, 2);
+  for (int byte : llvm::seq(4)) {
+    // OP_SEL=4..7 selects a contiguous packed FP4 pair in the source dword.
+    // SCALE_SEL=0 reads the E8M0 byte from scaleData[7:0].
+    auto cvt = LLVM::createLLVMIntrinsicCallOp(
+        rewriter, loc, "llvm.hcu.cvt.scale.pk.bf16.fp4", {resultType},
+        {packed, scaleData, b.i32_val(4 + byte), b.i1_val(false), b.i32_val(0)});
+    results.push_back(cvt.getResult(0));
+  }
+  return results;
+}
+
+SmallVector<Value>
+upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op, bool toFp16,
+                Value packedVec, const tt::AMD::TargetInfo &targetInfo,
+                Value scale) {
   assert((isa<triton::amdgpu::UpcastMXFPOp, triton::gpu::Fp4ToFpOp>(op)) &&
          "Expected UpcastMXFPOp or Fp4ToFpOp");
   Location loc = op->getLoc();
@@ -759,7 +790,7 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
   Value input = b.bitcast(packedVec, i32_ty);
 
   // fp4 to bf16 for cdna3: fp4->fp8->fp32
-  if (isaFamily == ISAFamily::CDNA3 && !toFp16) {
+  if (targetInfo.getISAFamily() == ISAFamily::CDNA3 && !toFp16) {
     // Step 1: extract EM bits for elements 0,2,4,6 and 1,3,5,7 respectively.
     // e2m1_6420_idx = | 0[0e6EM] | 0[0e4EM] | 0[0e2EM] | 0[0e0EM] |
     Value e2m1_6420_idx = b.and_(input, b.i32_val(0x07070707));
@@ -767,9 +798,12 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
     Value e2m1_7531_idx = b.and_(input, b.i32_val(0x70707070));
     e2m1_7531_idx = b.lshr(e2m1_7531_idx, b.i32_val(4));
 
-    // Step 2: convert fp4 to fp8 using LUT
-    Value resLutLo = b.i32_val(0xc4c0b800);
-    Value resLutHi = b.i32_val(0xd4d0ccc8);
+    // Step 2: use the FP8 encoding consumed by the packed conversion below.
+    // gfx938 uses E4M3FN (1.0 = 0x38), whereas AMD CDNA3 uses E4M3FNUZ
+    // (1.0 = 0x40). Using the FNUZ table on gfx938 doubles nonzero values.
+    bool usesFp8Fn = targetInfo.getGPUKind() == llvm::AMDGPU::GK_GFX938;
+    Value resLutLo = b.i32_val(usesFp8Fn ? 0xbcb8b000 : 0xc4c0b800);
+    Value resLutHi = b.i32_val(usesFp8Fn ? 0xccc8c4c0 : 0xd4d0ccc8);
     Value res_6420 = LLVM::createLLVMCallOp(rewriter, loc, funcOp,
                                             {resLutHi, resLutLo, e2m1_6420_idx})
                          .getResult();
@@ -797,8 +831,16 @@ SmallVector<Value> upcast8xMxfp4_SW(RewriterBase &rewriter, Operation *op,
     SmallVector<Value> pkVals{res_20, res_64, res_31, res_75};
     if (scale) {
       // pack 2 values together to help llvm backend codegen
-      Value scaleF32 =
-          b.bitcast(b.shl(b.zext(i32_ty, scale), b.i32_val(23)), f32_ty);
+      Value scaleBits = b.shl(b.zext(i32_ty, scale), b.i32_val(23));
+      if (usesFp8Fn) {
+        // E8M0 byte 0 is 2^-127, and byte 255 is NaN, not infinity.
+        // Setting the high mantissa bit fixes both encodings. An i8 add
+        // wraps 255 to 0, so only scale bytes 255 and 0 pass this test.
+        Value edge = b.icmp_ule(b.add(scale, b.i8_val(1)), b.i8_val(1));
+        scaleBits = b.or_(scaleBits,
+                          b.select(edge, b.i32_val(0x00400000), b.i32_val(0)));
+      }
+      Value scaleF32 = b.bitcast(scaleBits, f32_ty);
       Type v2f32 = vec_ty(f32_ty, 2);
       Value pkScale = b.undef(v2f32);
       pkScale = b.insert_element(pkScale, scaleF32, b.i32_val(0));

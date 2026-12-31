@@ -77,6 +77,7 @@ scale_compile_cases=(
 # Core numerical, synchronization and native-copy checks; the full runtime
 # module also retains the larger bank-placement matrix for standalone runs.
 scale_runtime_cases=(
+  "${hcu_file_path}/test_gfx938_mixed_dot_scaled.py"
   "${scale_runtime_file}::test_scaled_formats"
   "${scale_runtime_file}::test_two_stage_scale_pipeline"
   "${scale_runtime_file}::test_two_stage_mixed_scale_pipeline"
