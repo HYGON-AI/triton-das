@@ -26,17 +26,17 @@ using ::mlir::LLVM::AMD::upcast8xMxfp4_SW;
 namespace {
 
 SmallVector<Value> upcastMxfp4_SW(RewriterBase &rewriter,
-                                  amdgpu::UpcastMXFPOp upcastOp, bool toFp16,
-                                  ArrayRef<Value> values, int idx,
-                                  AMD::ISAFamily isaFamily,
-                                  Value scale = nullptr) {
+                                 amdgpu::UpcastMXFPOp upcastOp, bool toFp16,
+                                 ArrayRef<Value> values, int idx,
+                                 const AMD::TargetInfo &targetInfo,
+                                 Value scale = nullptr) {
   Location loc = upcastOp.getLoc();
   auto b = TritonLLVMOpBuilder(loc, rewriter);
   Value packedVec = b.undef(vec_ty(i8_ty, 4));
   for (int i : llvm::seq(4))
     packedVec = b.insert_element(packedVec, values[idx + i], b.i32_val(i));
-  return upcast8xMxfp4_SW(rewriter, upcastOp, toFp16, packedVec, isaFamily,
-                          scale);
+  return upcast8xMxfp4_SW(rewriter, upcastOp, toFp16, packedVec, targetInfo,
+                        scale);
 }
 
 Value mxfpScaleFp16(RewriterBase &rewriter, Location loc, Value v, Value scale,
@@ -83,18 +83,26 @@ Value mxfpScaleBf16ViaF32(RewriterBase &rewriter, Location loc, Value v,
 // Upcast 8 mxfp4 values from xVals starting at idx using the given scale
 // factor, and store the results into yVals
 static void upcast8xMxfp4(RewriterBase &rewriter, Location loc,
-                          AMD::ISAFamily isaFamily, amdgpu::UpcastMXFPOp op,
-                          ArrayRef<Value> xVals, bool useFp16, int idx,
-                          Value scale, SmallVector<Value> &yVals) {
+                         const AMD::TargetInfo &targetInfo,
+                         amdgpu::UpcastMXFPOp op, ArrayRef<Value> xVals,
+                         bool useFp16, int idx, Value scale,
+                         SmallVector<Value> &yVals) {
   auto b = TritonLLVMOpBuilder(loc, rewriter);
+  auto isaFamily = targetInfo.getISAFamily();
   /// fp4->bf16/f16 for cdna4
   if (isaFamily == AMD::ISAFamily::CDNA4) {
     Type retElemType = useFp16 ? f16_ty : bf16_ty;
-    SmallVector<Value, 4> v4i32 =
-        useFp16 ? upcast8xMxfp4_HW<ROCDL::CvtScaleF32PkF16Fp4Op>(
-                      rewriter, loc, xVals, idx, scale)
-                : upcast8xMxfp4_HW<ROCDL::CvtScaleF32PkBf16Fp4Op>(
-                      rewriter, loc, xVals, idx, scale);
+    SmallVector<Value, 4> v4i32;
+    if (!useFp16 && targetInfo.getArch() == "gfx946") {
+      v4i32 = LLVM::AMD::upcast8xMxfp4ToBf16_HCU(rewriter, loc, xVals, idx,
+                                                scale);
+    } else if (useFp16) {
+      v4i32 = upcast8xMxfp4_HW<ROCDL::CvtScaleF32PkF16Fp4Op>(
+          rewriter, loc, xVals, idx, scale);
+    } else {
+      v4i32 = upcast8xMxfp4_HW<ROCDL::CvtScaleF32PkBf16Fp4Op>(
+          rewriter, loc, xVals, idx, scale);
+    }
     for (int k = 0; k < 4; k++) {
       Value elements = b.bitcast(v4i32[k], vec_ty(retElemType, 2));
       yVals.push_back(b.extract_element(elements, b.i32_val(0)));
@@ -105,13 +113,13 @@ static void upcast8xMxfp4(RewriterBase &rewriter, Location loc,
   /// fp4->bf16 for cdna3
   if (isaFamily == AMD::ISAFamily::CDNA3 && !useFp16) {
     SmallVector<Value> v8bf16 =
-        upcastMxfp4_SW(rewriter, op, useFp16, xVals, idx, isaFamily, scale);
+        upcastMxfp4_SW(rewriter, op, useFp16, xVals, idx, targetInfo, scale);
     yVals.append(v8bf16.begin(), v8bf16.end());
     return;
   }
   /// fp4->f16 before cdna4, fp4->bf16 before cdna3
   SmallVector<Value> vf16 =
-      upcastMxfp4_SW(rewriter, op, useFp16, xVals, idx, isaFamily);
+      upcastMxfp4_SW(rewriter, op, useFp16, xVals, idx, targetInfo);
   for (int i = 0; i < 8; i++) {
     auto result =
         useFp16 ? mxfpScaleFp16(rewriter, loc, vf16[i], scale, op.getFastMath())
@@ -243,8 +251,8 @@ public:
         if (isPacked) {
           for (int j = 0; j < 16; j += 4) {
             auto idx = 16 * i + j;
-            upcast8xMxfp4(rewriter, loc, isaFamily, op, xVals, useFp16, idx,
-                          si[j / 8], yVals);
+            upcast8xMxfp4(rewriter, loc, targetInfo, op, xVals, useFp16, idx,
+                         si[j / 8], yVals);
           }
         } else {
           for (int j = 0; j < 32; j += 4) {
@@ -274,8 +282,8 @@ public:
         if (isPacked) {
           for (int j = 0; j < 16; j += 4) {
             auto idx = 16 * i + j;
-            upcast8xMxfp4(rewriter, loc, isaFamily, op, xVals, useFp16, idx,
-                          si[j / 4], yVals);
+            upcast8xMxfp4(rewriter, loc, targetInfo, op, xVals, useFp16, idx,
+                         si[j / 4], yVals);
           }
         } else {
           for (int j = 0; j < 32; j += 4) {

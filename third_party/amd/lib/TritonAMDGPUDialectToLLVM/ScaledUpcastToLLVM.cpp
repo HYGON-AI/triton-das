@@ -9,11 +9,15 @@ using namespace mlir;
 using namespace mlir::triton;
 using mlir::LLVM::AMD::upcast4xMxfp8_HW;
 using mlir::LLVM::AMD::upcast8xMxfp4_HW;
+using mlir::LLVM::AMD::upcast8xMxfp4ToBf16_HCU;
 
 namespace {
 struct ScaledUpcastFp4OpPattern
     : ConvertOpToLLVMPattern<amdgpu::ScaledUpcastFp4Op> {
-  using ConvertOpToLLVMPattern::ConvertOpToLLVMPattern;
+  ScaledUpcastFp4OpPattern(LLVMTypeConverter &typeConverter,
+                          PatternBenefit benefit, bool useHcuFp4ToBf16)
+      : ConvertOpToLLVMPattern(typeConverter, benefit),
+        useHcuFp4ToBf16(useHcuFp4ToBf16) {}
 
   LogicalResult
   matchAndRewrite(amdgpu::ScaledUpcastFp4Op upcastOp, OpAdaptor adaptor,
@@ -30,15 +34,20 @@ struct ScaledUpcastFp4OpPattern
 
     auto b = TritonLLVMOpBuilder(loc, rewriter);
     for (int i = 0; i < inputVals.size(); i += 4) {
-      SmallVector<Value, 4> v4i32 =
-          elemType.isF16() ? upcast8xMxfp4_HW<ROCDL::CvtScaleF32PkF16Fp4Op>(
-                                 rewriter, loc, inputVals, i, scaleVals[i * 2],
-                                 /*useShiftedScale=*/true)
-                           : upcast8xMxfp4_HW<ROCDL::CvtScaleF32PkBf16Fp4Op>(
-                                 rewriter, loc, inputVals, i, scaleVals[i * 2],
-                                 /*useShiftedScale=*/true);
-      for (int j = 0; j < 4; j++) {
-        Value elements = b.bitcast(v4i32[j], vec_ty(elemType, 2));
+      Value scale = scaleVals[i * 2];
+      SmallVector<Value, 4> packed;
+      if (useHcuFp4ToBf16 && elemType.isBF16()) {
+        packed = upcast8xMxfp4ToBf16_HCU(rewriter, loc, inputVals, i, scale,
+                                        /*scaleInBf16Exponent=*/true);
+      } else if (elemType.isF16()) {
+        packed = upcast8xMxfp4_HW<ROCDL::CvtScaleF32PkF16Fp4Op>(
+            rewriter, loc, inputVals, i, scale, /*useShiftedScale=*/true);
+      } else {
+        packed = upcast8xMxfp4_HW<ROCDL::CvtScaleF32PkBf16Fp4Op>(
+            rewriter, loc, inputVals, i, scale, /*useShiftedScale=*/true);
+      }
+      for (Value pair : packed) {
+        Value elements = b.bitcast(pair, vec_ty(elemType, 2));
         results.push_back(b.extract_element(elements, b.i32_val(0)));
         results.push_back(b.extract_element(elements, b.i32_val(1)));
       }
@@ -49,6 +58,9 @@ struct ScaledUpcastFp4OpPattern
     rewriter.replaceOp(upcastOp, result);
     return success();
   }
+
+private:
+  bool useHcuFp4ToBf16;
 };
 
 struct ScaledUpcastFp8OpPattern
@@ -105,7 +117,7 @@ struct ScaledUpcastFp8OpPattern
 
 void mlir::triton::AMD::populateScaledUpcastOpToLLVMPatterns(
     LLVMTypeConverter &typeConverter, RewritePatternSet &patterns,
-    PatternBenefit benefit) {
-  patterns.add<ScaledUpcastFp4OpPattern>(typeConverter, benefit);
+    PatternBenefit benefit, bool useHcuFp4ToBf16) {
+  patterns.add<ScaledUpcastFp4OpPattern>(typeConverter, benefit, useHcuFp4ToBf16);
   patterns.add<ScaledUpcastFp8OpPattern>(typeConverter, benefit);
 }

@@ -397,8 +397,9 @@ struct ConvertTritonHCUToLLVM
                                               targetInfo, commonBenefit);
     AMD::populateSPMDOpToLLVMPattern(typeConverter, patterns, AMDBenefit);
 
-    mlir::triton::AMD::populateTritonAMDGPUToLLVMPatterns(typeConverter,
-                                                          patterns, AMDBenefit);
+    mlir::triton::AMD::populateTritonAMDGPUToLLVMPatterns(
+        typeConverter, patterns, AMDBenefit,
+        /*useHcuFp4ToBf16=*/targetInfo.getArch() == "gfx946");
     mlir::triton::AMD::populateUpcastMXFPToLLVMPatterns(typeConverter, patterns,
                                                         targetInfo, AMDBenefit);
     HCU::populateFp4ToFpToLLVMPatterns(typeConverter, patterns,

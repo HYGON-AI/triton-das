@@ -17,7 +17,7 @@ void populateConcatOpToLLVMPatterns(mlir::LLVMTypeConverter &typeConverter,
 
 void populateScaledUpcastOpToLLVMPatterns(
     mlir::LLVMTypeConverter &typeConverter, mlir::RewritePatternSet &patterns,
-    mlir::PatternBenefit benefit);
+    mlir::PatternBenefit benefit, bool useHcuFp4ToBf16);
 
 } // namespace mlir::triton::AMD
 
