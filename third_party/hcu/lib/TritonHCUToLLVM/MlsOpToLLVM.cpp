@@ -2476,6 +2476,155 @@ private:
 };
 
 //--------------------------------------------------------------------------------------------------
+// Explicit HCU Gluon primitives: descriptor-based ds_read_matrix and
+// warp-level ds_bpermute.
+//--------------------------------------------------------------------------------------------------
+
+struct HCUDsReadMatrixOpConversion
+    : public ConvertOpToLLVMPattern<triton::amdgpu::HCUDsReadMatrixOp> {
+  HCUDsReadMatrixOpConversion(LLVMTypeConverter &typeConverter,
+                              const AMD::TargetInfo &targetInfo,
+                              PatternBenefit benefit)
+      : ConvertOpToLLVMPattern<triton::amdgpu::HCUDsReadMatrixOp>(typeConverter,
+                                                                  benefit),
+        targetInfo(targetInfo) {}
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::HCUDsReadMatrixOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    if (!AMD::supportsHCUISAFeature(targetInfo.getArch(),
+                                    AMD::HCUISAFeature::MLS))
+      return op.emitOpError(
+                 "requires an MLS-capable HCU target "
+                 "(gfx938/gfx92a/gfx946/gfx948), got ")
+             << targetInfo.getArch();
+    Location loc = op.getLoc();
+    auto *ctx = rewriter.getContext();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto resTy = cast<RankedTensorType>(op.getResult().getType());
+    auto distEnc = cast<DistributedEncodingTrait>(resTy.getEncoding());
+    unsigned numElems = distEnc.getTotalElemsPerThread(resTy.getShape());
+    unsigned elemBitWidth = resTy.getElementType().getIntOrFloatBitWidth();
+    Type llvmElemTy = getTypeConverter()->convertType(resTy.getElementType());
+
+    Type dsResTy;
+    if (elemBitWidth == 16) {
+      dsResTy = vec_ty(llvmElemTy, numElems);
+    } else if (elemBitWidth == 32) {
+      dsResTy = vec_ty(i32_ty, numElems);
+    } else if (elemBitWidth == 8) {
+      if (numElems % 4 != 0)
+        return op.emitOpError("8-bit element count per thread must be divisible by 4");
+      dsResTy = vec_ty(i32_ty, numElems / 4);
+    } else {
+      return op.emitOpError("unsupported element bitwidth: ") << elemBitWidth;
+    }
+
+    auto srcTy = cast<MemDescType>(op.getSrc().getType());
+    Type srcElemTy = getTypeConverter()->convertType(srcTy.getElementType());
+    auto smemObj = LLVM::getSharedMemoryObjectFromStruct(loc, adaptor.getSrc(),
+                                                         srcElemTy, rewriter);
+    Value smemPtr = smemObj.getBase();
+    if (Value byteOffset = adaptor.getByteOffset())
+      smemPtr = b.gep(ptr_ty(ctx, 3), i8_ty, smemPtr, byteOffset);
+    StringRef dsOpName =
+        op.getTranspose()
+            ? ROCDL::hcu_ds_read_matrix_trans_format::getOperationName()
+            : ROCDL::hcu_ds_read_matrix_format::getOperationName();
+
+    OperationState loweredOp(loc, dsOpName);
+    loweredOp.addTypes(dsResTy);
+    loweredOp.addOperands(smemPtr);
+    loweredOp.addAttribute("offset",
+                           rewriter.getI32IntegerAttr(op.getOffset()));
+    loweredOp.addAttribute(
+        "element", rewriter.getI8IntegerAttr(static_cast<int8_t>(op.getElement())));
+    loweredOp.addAttribute(
+        "row", rewriter.getI8IntegerAttr(static_cast<int8_t>(op.getRow())));
+    loweredOp.addAttribute(
+        "col", rewriter.getI8IntegerAttr(static_cast<int8_t>(op.getCol())));
+    loweredOp.addAttribute(
+        "alt", rewriter.getI8IntegerAttr(static_cast<int8_t>(op.getAlt())));
+
+    Value loaded = rewriter.create(loweredOp)->getResult(0);
+    SmallVector<Value> elems;
+    elems.reserve(numElems);
+    if (elemBitWidth == 16) {
+      for (unsigned i = 0; i < numElems; ++i)
+        elems.push_back(b.extract_element(llvmElemTy, loaded, b.i32_val(i)));
+    } else if (elemBitWidth == 32) {
+      for (unsigned i = 0; i < numElems; ++i) {
+        Value elem = b.extract_element(i32_ty, loaded, b.i32_val(i));
+        if (llvmElemTy != i32_ty)
+          elem = b.bitcast(elem, llvmElemTy);
+        elems.push_back(elem);
+      }
+    } else {
+      unsigned numDwords = numElems / 4;
+      Type byteVecTy = vec_ty(i8_ty, 4);
+      for (unsigned i = 0; i < numDwords; ++i) {
+        Value dw = b.extract_element(i32_ty, loaded, b.i32_val(i));
+        Value bytes = b.bitcast(dw, byteVecTy);
+        for (unsigned j = 0; j < 4; ++j) {
+          Value byte = b.extract_element(i8_ty, bytes, b.i32_val(j));
+          if (llvmElemTy != i8_ty)
+            byte = b.bitcast(byte, llvmElemTy);
+          elems.push_back(byte);
+        }
+      }
+    }
+
+    rewriter.replaceOp(
+        op, packLLElements(loc, getTypeConverter(), elems, rewriter, resTy));
+    return success();
+  }
+
+private:
+  const AMD::TargetInfo &targetInfo;
+};
+
+struct HCUDsBpermuteOpConversion
+    : public ConvertOpToLLVMPattern<triton::amdgpu::HCUDsBpermuteOp> {
+  using ConvertOpToLLVMPattern<
+      triton::amdgpu::HCUDsBpermuteOp>::ConvertOpToLLVMPattern;
+
+  LogicalResult
+  matchAndRewrite(triton::amdgpu::HCUDsBpermuteOp op, OpAdaptor adaptor,
+                  ConversionPatternRewriter &rewriter) const override {
+    Location loc = op.getLoc();
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    auto emitOne = [&](Value lane, Value val, Type llvmElemTy) -> Value {
+      Value permuteAddr = b.shl(lane, b.i32_val(2));
+      Value inI32 = llvmElemTy.isF32() ? b.bitcast(val, i32_ty) : val;
+      Value outI32 =
+          ROCDL::DsBpermuteOp::create(rewriter, loc, i32_ty, permuteAddr, inI32);
+      return llvmElemTy.isF32() ? b.bitcast(outI32, f32_ty) : outI32;
+    };
+
+    Type valType = op.getVal().getType();
+    if (auto tensorTy = dyn_cast<RankedTensorType>(valType)) {
+      Type llvmElemTy =
+          getTypeConverter()->convertType(tensorTy.getElementType());
+      auto lanes = unpackLLElements(loc, adaptor.getLane(), rewriter);
+      auto vals = unpackLLElements(loc, adaptor.getVal(), rewriter);
+      SmallVector<Value> outVals;
+      outVals.reserve(vals.size());
+      for (size_t i = 0; i < vals.size(); ++i)
+        outVals.push_back(emitOne(lanes[i], vals[i], llvmElemTy));
+      rewriter.replaceOp(
+          op, packLLElements(loc, getTypeConverter(), outVals, rewriter,
+                             op.getResult().getType()));
+      return success();
+    }
+
+    Type llvmElemTy = getTypeConverter()->convertType(valType);
+    rewriter.replaceOp(
+        op, emitOne(adaptor.getLane(), adaptor.getVal(), llvmElemTy));
+    return success();
+  }
+};
+
+//--------------------------------------------------------------------------------------------------
 // DotOperand VGPR → MLS shared via ds_write_matrix_format (reverse of LocalLoad)
 //--------------------------------------------------------------------------------------------------
 
@@ -2493,6 +2642,8 @@ void populateMLSOpToLLVMPatterns(LLVMTypeConverter &typeConverter,
                MLSMatrixStoreFromRegOpConversion,
                MLSLocalLoadOpConversion>(typeConverter, targetInfo,
                                          axisInfoAnalysis, benefit);
+  patterns.add<HCUDsBpermuteOpConversion>(typeConverter, benefit);
+  patterns.add<HCUDsReadMatrixOpConversion>(typeConverter, targetInfo, benefit);
 }
 } // namespace mlir::triton::AMD
 

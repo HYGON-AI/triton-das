@@ -1181,4 +1181,49 @@ def HCUPackedScaleFmaOp : TT_AMDGPU_Op<"hcu_packed_scale_fma", [Pure,
   let assemblyFormat = "$dot `,` $aScale `,` $bScale `,` $accumulator attr-dict `:` type($dot)";
 }
 
+def HCUDsReadMatrixOp : TT_AMDGPU_Op<"hcu_ds_read_matrix"> {
+  let summary = "Emit HCU ds_read_matrix[_trans]_format from a shared memory descriptor";
+  let description = [{
+    Low-level HCU matrix read directly from a SharedMemorySpace descriptor with
+    an optional dynamic `byte_offset`, static immediate `offset`, and format
+    descriptors on MLS-capable HCU targets (gfx938/gfx92a/gfx946/gfx948).
+    Holding the descriptor directly lets AllocationAnalysis and Membar track
+    lifetime and synchronization natively.
+  }];
+  let arguments = (ins
+    Arg<TTG_MemDescType, "Source shared memory descriptor", [MemRead<SharedMemory>]>:$src,
+    Optional<I32>:$byte_offset,
+    I32Attr:$offset,
+    BoolAttr:$transpose,
+    I8Attr:$element,
+    I8Attr:$row,
+    I8Attr:$col,
+    I8Attr:$alt
+  );
+  let results = (outs RankedTensorOf<[I32, F32, F16, BF16, I16, I8, F8E4M3FN, F8E5M2]>:$result);
+  let assemblyFormat = [{
+    $src (`[` $byte_offset^ `]`)?
+    `offset` `=` $offset `transpose` `=` $transpose `element` `=` $element
+    `row` `=` $row `col` `=` $col `alt` `=` $alt attr-dict
+    `:` qualified(type($src)) `->` type($result)
+  }];
+  let hasVerifier = 1;
+}
+
+def HCUDsBpermuteOp : TT_AMDGPU_Op<"hcu_ds_bpermute", [Pure,
+    TypesMatchWith<"result matches val", "val", "result", "$_self">]> {
+  let summary = "Emit HCU ds_bpermute_b32 cross-lane read";
+  let description = [{
+    Gather a 32-bit value from `lane` (shifted left by 2 bytes inside lowering)
+    within the wave using `rocdl.ds_bpermute`.
+  }];
+  let arguments = (ins
+    AnyTypeOf<[I32, RankedTensorOf<[I32]>]>:$lane,
+    AnyTypeOf<[I32, F32, RankedTensorOf<[I32, F32]>]>:$val
+  );
+  let results = (outs AnyTypeOf<[I32, F32, RankedTensorOf<[I32, F32]>]>:$result);
+  let assemblyFormat = "$lane `,` $val attr-dict `:` type($lane) `,` type($val)";
+  let hasVerifier = 1;
+}
+
 #endif

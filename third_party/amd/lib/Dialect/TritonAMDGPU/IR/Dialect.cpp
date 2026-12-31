@@ -991,4 +991,65 @@ LogicalResult ScaleWriteOp::verify() {
   return success();
 }
 
+LogicalResult HCUDsReadMatrixOp::verify() {
+  auto srcTy = getSrc().getType();
+  if (!isa<triton::gpu::SharedMemorySpaceAttr>(srcTy.getMemorySpace()))
+    return emitOpError("requires a SharedMemorySpace descriptor");
+  if (srcTy.getShape() != srcTy.getAllocShape())
+    return emitOpError(
+        "does not support memdesc_subslice views; pass the base descriptor "
+        "or a memdesc_index view");
+
+  int64_t offset = getOffset();
+  int64_t element = getElement();
+  int64_t row = getRow();
+  int64_t col = getCol();
+  int64_t alt = getAlt();
+  if (offset < 0 || offset > 0xffff)
+    return emitOpError("offset must be in [0, 65535], got ") << offset;
+  if (element < 0 || element > 3)
+    return emitOpError("element must be in [0, 3], got ") << element;
+  if (row < 0 || row > 5)
+    return emitOpError("row must be in [0, 5], got ") << row;
+  if (col < 0 || col > 5)
+    return emitOpError("col must be in [0, 5], got ") << col;
+  if (alt < 0 || alt > 3)
+    return emitOpError("alt must be in [0, 3], got ") << alt;
+
+  auto resTy = getResult().getType();
+  auto distEnc =
+      dyn_cast<triton::gpu::DistributedEncodingTrait>(resTy.getEncoding());
+  if (!distEnc)
+    return emitOpError("result must have a distributed layout encoding");
+  unsigned elemBits = resTy.getElementType().getIntOrFloatBitWidth();
+  unsigned expectedBits = (element == 0 || element == 1) ? 8
+                          : element == 2                 ? 16
+                                                         : 32;
+  if (elemBits != expectedBits)
+    return emitOpError("element encoding ")
+           << element << " requires " << expectedBits
+           << "-bit result element type, got " << elemBits << "-bit";
+  unsigned elemsPerThread = distEnc.getTotalElemsPerThread(resTy.getShape());
+  unsigned totalBits = elemsPerThread * elemBits;
+  if (totalBits % 32 != 0 ||
+      (totalBits != 64 && totalBits != 128 && totalBits != 256))
+    return emitOpError(
+               "requires 64, 128, or 256 bits per thread (2, 4, or 8 dwords); "
+               "got ")
+           << totalBits << " bits";
+  return success();
+}
+
+LogicalResult HCUDsBpermuteOp::verify() {
+  auto laneTy = dyn_cast<RankedTensorType>(getLane().getType());
+  auto valTy = dyn_cast<RankedTensorType>(getVal().getType());
+  if (bool(laneTy) != bool(valTy))
+    return emitOpError("lane and val must both be scalars or both be tensors");
+  if (laneTy && (laneTy.getShape() != valTy.getShape() ||
+                 laneTy.getEncoding() != valTy.getEncoding()))
+    return emitOpError("lane and val tensors must have identical shape and "
+                       "layout encoding");
+  return success();
+}
+
 } // namespace mlir::triton::amdgpu
