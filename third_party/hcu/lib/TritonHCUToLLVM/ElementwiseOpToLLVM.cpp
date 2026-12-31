@@ -2956,6 +2956,90 @@ private:
   bool ftz;
 };
 
+static inline Value emitFastLog2F32(Location loc,
+                                    ConversionPatternRewriter &rewriter,
+                                    Operation *op, Type funcType, Value src,
+                                    bool ftz) {
+  auto b = TritonLLVMOpBuilder(loc, rewriter);
+  Value needScale = b.false_val();
+  Value scaledSrc = src;
+  if (!ftz) {
+    // For non-ftz cases, scale subnormal inputs (0 < x < 2^{-126}) up by 2^{32}
+    // so llvm.amdgcn.log.f32 does not flush them to zero. Ordered compare keeps
+    // +inf and NaN unscaled; +/-0 and negative inputs still produce -inf/NaN
+    // after scaling by 2^{32} and adding -32.
+    std::tie(needScale, scaledSrc) =
+        scaleUpIfDenorm(rewriter, loc, src, 0x1.0p-126f, 0x1.0p+32f);
+  }
+
+  // llvm.amdgcn.log.f32 provides direct access to v_log_f32, which computes
+  // log2(x) with ~1 ULP accuracy and flushes denormal inputs.
+  LLVM::LLVMFuncOp funcOp = appendOrGetExternFuncOp(
+      rewriter, op, "llvm.amdgcn.log.f32", funcType);
+  Value intrinsicsOutput =
+      LLVM::createLLVMCallOp(rewriter, loc, funcOp, scaledSrc).getResult();
+
+  if (!ftz) {
+    Value adjusted = b.fadd(f32_ty, intrinsicsOutput, b.f32_val(-32.0f));
+    return b.select(needScale, adjusted, intrinsicsOutput);
+  }
+  return intrinsicsOutput;
+}
+
+struct Log2OpConversion
+    : ElementwiseOpConversionBase<math::Log2Op, Log2OpConversion> {
+  explicit Log2OpConversion(LLVMTypeConverter &typeConverter,
+                            ModuleAxisInfoAnalysis &axisInfoAnalysis, bool ftz,
+                            PatternBenefit benefit)
+      : ElementwiseOpConversionBase(typeConverter, axisInfoAnalysis, benefit),
+        ftz(ftz) {}
+
+  SmallVector<Value> createDestOps(math::Log2Op op, OpAdaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    // Only accelerate FP32 inputs; other types (e.g. FP64/FP16) fall through to
+    // ROCDL/OCML conversions.
+    if (!elemTy.isF32())
+      return {};
+
+    Type funcType = getFunctionType(elemTy, operands[0]);
+    return {emitFastLog2F32(loc, rewriter, op, funcType, operands[0][0], ftz)};
+  }
+
+private:
+  bool ftz;
+};
+
+struct LogOpConversionApprox
+    : ElementwiseOpConversionBase<math::LogOp, LogOpConversionApprox> {
+  explicit LogOpConversionApprox(LLVMTypeConverter &typeConverter,
+                                 ModuleAxisInfoAnalysis &axisInfoAnalysis,
+                                 bool ftz, PatternBenefit benefit)
+      : ElementwiseOpConversionBase(typeConverter, axisInfoAnalysis, benefit),
+        ftz(ftz) {}
+
+  SmallVector<Value> createDestOps(math::LogOp op, OpAdaptor adaptor,
+                                   ConversionPatternRewriter &rewriter,
+                                   Type elemTy, MultipleOperandsRange operands,
+                                   Location loc) const {
+    // Only accelerate FP32 inputs; other types (e.g. FP64/FP16) fall through to
+    // ROCDL/OCML conversions.
+    if (!elemTy.isF32())
+      return {};
+
+    auto b = TritonLLVMOpBuilder(loc, rewriter);
+    Type funcType = getFunctionType(elemTy, operands[0]);
+    Value log2Val =
+        emitFastLog2F32(loc, rewriter, op, funcType, operands[0][0], ftz);
+    const double ln2 = 0.6931471805599453;
+    return {b.fmul(f32_ty, log2Val, b.f32_val(ln2))};
+  }
+
+private:
+  bool ftz;
+};
+
 } // namespace
 
 namespace mlir::triton::HCU {
@@ -3079,6 +3163,9 @@ void populateElementwiseOpToLLVMPatterns(
   // Exp2OpConversion will return failure and later pass will call
   // __ocml_exp2_f64 for higher-precision calculation
   patterns.add<Exp2OpConversion>(typeConverter, axisInfoAnalysis, ftz, benefit);
+  patterns.add<LogOpConversionApprox>(typeConverter, axisInfoAnalysis, ftz,
+                                      benefit);
+  patterns.add<Log2OpConversion>(typeConverter, axisInfoAnalysis, ftz, benefit);
   patterns.add<RsqrtOpConversion>(typeConverter, axisInfoAnalysis, ftz,
                                   benefit);
   patterns.add<SqrtOpConversion>(typeConverter, axisInfoAnalysis, ftz, benefit);
