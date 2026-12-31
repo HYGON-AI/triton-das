@@ -6,7 +6,7 @@ from .._layouts import MmacLayout
 from triton.experimental.gluon.language._layouts import (
     SharedLayout, DistributedLayout, SharedLinearLayout, DistributedLinearLayout,
 )
-from triton.experimental.gluon.language._core import builtin, _unwrap_if_constexpr
+from triton.experimental.gluon.language._core import ir, builtin, _unwrap_if_constexpr
 from triton.experimental.gluon import language as gl
 
 
@@ -55,6 +55,21 @@ class MlsSharedLayout(SharedLayout):
 
 
 @builtin
+def allocate_raw_shared_memory(nbytes, alignment=16, _semantic=None) -> gl.shared_memory_descriptor:
+    """Allocate an exact byte-sized HCU LDS buffer without power-of-two rounding."""
+    nbytes = _unwrap_if_constexpr(nbytes)
+    alignment = _unwrap_if_constexpr(alignment)
+    if type(nbytes) is not int or nbytes <= 0:
+        raise ValueError("nbytes must be a positive compile-time integer")
+    if type(alignment) is not int or alignment <= 0 or (alignment & (alignment - 1)) != 0:
+        raise ValueError("alignment must be a positive power-of-two compile-time integer")
+    layout = gl.SwizzledSharedLayout(1, 1, 1, [0])
+    ty = gl.shared_memory_descriptor_type(gl.int8, [nbytes], layout, [nbytes])
+    handle = _semantic.builder.create_hcu_local_alloc_aligned(ty.to_ir(_semantic.builder), alignment)
+    return gl.shared_memory_descriptor(handle, gl.int8, [nbytes], layout, [nbytes])
+
+
+@builtin
 def set_priority(priority, _semantic=None):
     """Set the current wave's scheduling priority (0..3); no synchronization."""
     priority = _unwrap_if_constexpr(priority)
@@ -74,6 +89,132 @@ def wait_lgkmcnt(count=0, _semantic=None):
     if type(count) is not int or not 0 <= count <= 15:
         raise ValueError("lgkmcnt must be a compile-time integer in [0, 15]")
     _semantic.builder.create_hcu_wait_lgkmcnt(count)
+
+
+@builtin
+def wait_vmcnt(count=0, _semantic=None):
+    """Wait until this wave's VMEM counter is at most count (0..63)."""
+    count = _unwrap_if_constexpr(count)
+    if type(count) is not int or not 0 <= count <= 63:
+        raise ValueError("vmcnt must be a compile-time integer in [0, 63]")
+    _semantic.builder.create_hcu_wait_vmcnt(count)
+
+
+_DS_READ_MATRIX_ELEM_ENC = {8: 1, 16: 2, 32: 3}
+_DS_READ_MATRIX_TILE_ENC = {8: 0, 16: 1, 32: 2, 64: 3, 128: 4, 256: 5}
+_DS_READ_MATRIX_INTERLEAVE_ENC = {1: 0, 2: 1, 4: 2, 8: 3}
+
+
+@builtin
+def ds_read_matrix(smem, byte_offset=0, tile=(32, 16), transpose=False, interleave=1,
+                   dtype=gl.bfloat16, layout=None, shape=None, _semantic=None, _generator=None):
+    """Emit a native HCU ``ds_read_matrix[_trans]_format`` from a shared memory descriptor.
+
+    Requires an MLS-capable HCU target (``gfx938``/``gfx92a``/``gfx946``/``gfx948``).
+    ``smem`` must be a ``shared_memory_descriptor`` (base allocation or
+    ``index`` view; ``slice`` subviews are rejected). ``byte_offset`` may be a
+    non-negative compile-time integer or scalar integer tensor byte offset from
+    the base of ``smem``. ``tile`` specifies the logical ``(rows, cols)``
+    matrix tile geometry (each in ``{8, 16, 32, 64, 128, 256}``) and
+    ``interleave`` must be in ``{1, 2, 4, 8}``.
+    """
+    if not isinstance(smem, gl.shared_memory_descriptor):
+        raise ValueError("ds_read_matrix requires a shared_memory_descriptor")
+
+    byte_offset = _unwrap_if_constexpr(byte_offset)
+    tile = _unwrap_if_constexpr(tile)
+    transpose = _unwrap_if_constexpr(transpose)
+    interleave = _unwrap_if_constexpr(interleave)
+    dtype = _unwrap_if_constexpr(dtype)
+    layout = _unwrap_if_constexpr(layout)
+    shape = _unwrap_if_constexpr(shape)
+
+    if type(byte_offset) is int:
+        if byte_offset < 0:
+            raise ValueError("byte_offset must be non-negative")
+        if byte_offset <= 0xffff:
+            imm_offset = byte_offset
+            dyn_offset = ir.value()
+        else:
+            imm_offset = 0
+            dyn_offset = _semantic.cast(_semantic.to_tensor(byte_offset), gl.int32).handle
+    else:
+        offset_tensor = _semantic.to_tensor(byte_offset)
+        if offset_tensor.type.is_block() or not offset_tensor.dtype.is_int():
+            raise ValueError("byte_offset must be a non-negative int or scalar integer tensor")
+        imm_offset = 0
+        dyn_offset = _semantic.cast(offset_tensor, gl.int32).handle
+
+    if type(transpose) is not bool:
+        raise ValueError("transpose must be a compile-time bool")
+    if isinstance(tile, gl.tensor) or not hasattr(tile, "__iter__"):
+        raise ValueError("tile must be a rank-2 tuple of compile-time integers")
+    tile = tuple(_unwrap_if_constexpr(d) for d in tile)
+    if len(tile) != 2 or any(type(d) is not int or d not in _DS_READ_MATRIX_TILE_ENC for d in tile):
+        raise ValueError(f"tile dimensions must be in {sorted(_DS_READ_MATRIX_TILE_ENC)}, got {tile}")
+    row_enc, col_enc = _DS_READ_MATRIX_TILE_ENC[tile[0]], _DS_READ_MATRIX_TILE_ENC[tile[1]]
+
+    if type(interleave) is not int or interleave not in _DS_READ_MATRIX_INTERLEAVE_ENC:
+        raise ValueError(f"interleave must be in {sorted(_DS_READ_MATRIX_INTERLEAVE_ENC)}, got {interleave}")
+    alt_enc = _DS_READ_MATRIX_INTERLEAVE_ENC[interleave]
+
+    allowed_dtypes = (gl.int32, gl.float32, gl.float16, gl.bfloat16, gl.int16, gl.int8, gl.float8e4nv, gl.float8e5)
+    if dtype not in allowed_dtypes or dtype.primitive_bitwidth not in _DS_READ_MATRIX_ELEM_ENC:
+        raise ValueError(f"unsupported dtype for ds_read_matrix: {dtype}")
+    elem_enc = _DS_READ_MATRIX_ELEM_ENC[dtype.primitive_bitwidth]
+
+    if layout is None:
+        if shape is not None:
+            raise ValueError("shape cannot be specified when layout is None")
+        elems_per_thread = 128 // dtype.primitive_bitwidth
+        num_warps = int(_unwrap_if_constexpr(_semantic.num_warps(_generator)))
+        threads_per_warp = int(getattr(_semantic.builder.options, "warp_size", 64))
+        layout = gl.BlockedLayout([elems_per_thread], [threads_per_warp], [num_warps], [0])
+        shape = [num_warps * threads_per_warp * elems_per_thread]
+    else:
+        if not isinstance(layout, DistributedLayout):
+            raise ValueError("layout must be a DistributedLayout")
+        if shape is None:
+            if not isinstance(layout, gl.BlockedLayout):
+                raise ValueError("shape is required when layout is not BlockedLayout")
+            shape = [
+                int(spt) * int(tpw) * int(wpc)
+                for spt, tpw, wpc in zip(layout.size_per_thread, layout.threads_per_warp, layout.warps_per_cta)
+            ]
+        else:
+            shape = [_unwrap_if_constexpr(d) for d in shape]
+
+    ret_ty = gl.distributed_type(dtype, list(shape), layout)
+    handle = _semantic.builder.create_hcu_ds_read_matrix(
+        ret_ty.to_ir(_semantic.builder), smem.handle, dyn_offset, imm_offset,
+        transpose, elem_enc, row_enc, col_enc, alt_enc)
+    return gl.tensor(handle, ret_ty)
+
+
+@builtin
+def ds_bpermute(lane, value, _semantic=None):
+    """Cross-lane 32-bit gather via native HCU ``ds_bpermute_b32``.
+
+    ``lane`` is a logical lane index (shifted left by 2 bytes during lowering).
+    Supports scalar or matching-layout tensor ``int32`` / ``float32`` values.
+    """
+    lane = _semantic.to_tensor(lane)
+    value = _semantic.to_tensor(value)
+    if value.dtype not in (gl.int32, gl.float32):
+        raise ValueError(f"ds_bpermute requires int32 or float32 value, got {value.dtype}")
+    if not lane.dtype.is_int():
+        raise ValueError(f"ds_bpermute requires integer lane index, got {lane.dtype}")
+    lane = _semantic.cast(lane, gl.int32)
+    if value.type.is_block() and not lane.type.is_block():
+        lane = _semantic.broadcast_impl_value(lane, value)[0]
+    elif lane.type.is_block() and not value.type.is_block():
+        raise ValueError("ds_bpermute cannot pass a tensor lane index with a scalar value")
+    elif lane.type.is_block() and value.type.is_block():
+        if lane.shape != value.shape or lane.type.layout != value.type.layout:
+            raise ValueError("ds_bpermute lane and value tensors must have matching shape and layout")
+    handle = _semantic.builder.create_hcu_ds_bpermute(
+        value.type.to_ir(_semantic.builder), lane.handle, value.handle)
+    return gl.tensor(handle, value.type)
 
 
 @builtin

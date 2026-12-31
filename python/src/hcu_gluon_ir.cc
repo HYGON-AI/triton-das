@@ -39,6 +39,38 @@ void init_hcu_gluon_ir(py::handle builder) {
         /*load=*/nullptr, /*store=*/nullptr,
         /*ds=*/self.getBuilder().getI32IntegerAttr(count));
   });
+  bind("create_hcu_wait_vmcnt", [](TritonOpBuilder &self, int32_t count) {
+    self.create<ttag::MemoryCounterWaitOp>(
+        /*load=*/self.getBuilder().getI32IntegerAttr(count),
+        /*store=*/nullptr,
+        /*ds=*/nullptr);
+  });
+  bind("create_hcu_local_alloc_aligned",
+       [](TritonOpBuilder &self, Type resultTy, int32_t alignment) -> Value {
+         return self.create<ttg::LocalAllocOp>(resultTy, Value(), alignment)
+             .getResult();
+       });
+  bind("create_hcu_ds_read_matrix",
+       [](TritonOpBuilder &self, Type resultTy, Value src, Value byteOffset,
+          int32_t offset, bool transpose, int8_t element, int8_t row,
+          int8_t col, int8_t alt) -> Value {
+         return self
+             .create<ttag::HCUDsReadMatrixOp>(
+                 resultTy, src, byteOffset,
+                 self.getBuilder().getI32IntegerAttr(offset),
+                 self.getBuilder().getBoolAttr(transpose),
+                 self.getBuilder().getI8IntegerAttr(element),
+                 self.getBuilder().getI8IntegerAttr(row),
+                 self.getBuilder().getI8IntegerAttr(col),
+                 self.getBuilder().getI8IntegerAttr(alt))
+             .getResult();
+       });
+  bind("create_hcu_ds_bpermute",
+       [](TritonOpBuilder &self, Type resultTy, Value lane,
+          Value val) -> Value {
+         return self.create<ttag::HCUDsBpermuteOp>(resultTy, lane, val)
+             .getResult();
+       });
   bind("create_hcu_s_barrier", [](TritonOpBuilder &self) {
     enableHcuGluonInlining(self.getContext());
     self.create<ROCDL::SBarrierOp>();

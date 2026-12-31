@@ -1,5 +1,39 @@
 // HCU membar regression tests.
-// RUN: triton-opt %s -split-input-file --convert-scf-to-cf --allocate-shared-memory -test-tritonamdgpu-membar | FileCheck %s
+// RUN: triton-opt %s -split-input-file --allocate-shared-memory -test-tritonamdgpu-membar | FileCheck %s
+
+#shared = #ttg.swizzled_shared<{vec = 1, perPhase = 1, maxPhase = 1, order = [0]}>
+#blocked = #ttg.blocked<{sizePerThread = [8], threadsPerWarp = [64], warpsPerCTA = [2], order = [0]}>
+!tile = tensor<1024xbf16, #blocked>
+!buf = !ttg.memdesc<1024xbf16, #shared, #ttg.shared_memory, mutable>
+module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 2 : i32, ttg.target = "hip:gfx946", "ttg.threads-per-warp" = 64 : i32} {
+  // CHECK-LABEL: @matrix_read_raw_and_war_barriers
+  tt.func @matrix_read_raw_and_war_barriers(%x: !tile, %delta: i32) -> !tile {
+    %buf = ttg.local_alloc : () -> !buf
+    // CHECK: ttg.local_store
+    // CHECK-NEXT: ttg.local_barrier
+    // CHECK-NEXT: {{.*}}amdg.hcu_ds_read_matrix
+    // CHECK-NEXT: ttg.local_barrier
+    // CHECK-NEXT: ttg.local_store
+    ttg.local_store %x, %buf : !tile -> !buf
+    %data = amdg.hcu_ds_read_matrix %buf[%delta] offset = 0 transpose = false element = 2 row = 2 col = 1 alt = 0 : !buf -> !tile
+    ttg.local_store %x, %buf : !tile -> !buf
+    tt.return %data : !tile
+  }
+
+  // CHECK-LABEL: @matrix_read_disjoint_buffers_no_barrier
+  tt.func @matrix_read_disjoint_buffers_no_barrier(%x: !tile) -> !tile {
+    %buf0 = ttg.local_alloc : () -> !buf
+    %buf1 = ttg.local_alloc : () -> !buf
+    // CHECK: ttg.local_store
+    // CHECK-NOT: ttg.local_barrier
+    // CHECK-NEXT: {{.*}}amdg.hcu_ds_read_matrix
+    ttg.local_store %x, %buf0 : !tile -> !buf
+    %data = amdg.hcu_ds_read_matrix %buf1 offset = 0 transpose = false element = 2 row = 2 col = 1 alt = 0 : !buf -> !tile
+    tt.return %data : !tile
+  }
+}
+
+// -----
 
 #AL = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
 #A_SHARED = #ttg.swizzled_shared<{vec = 2, perPhase = 2, maxPhase = 4, order = [1, 0]}>
